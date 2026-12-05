@@ -33,6 +33,21 @@ const INITIAL_SAMPLE_INVOICES = [
   },
   {
     id: 'INV-1002',
+    fileName: 'deccan_cloud_solutions_gst_119.pdf',
+    vendorName: 'Deccan Cloud Solutions Pvt. Ltd.',
+    invoiceNumber: 'DCS/26-27/119',
+    invoiceDate: '2026-12-02',
+    dueDate: '2026-12-20',
+    currency: 'INR',
+    totalAmount: 124500.0,
+    processingStatus: 'COMPLETED',
+    validationOutcome: 'NO_ISSUES_DETECTED',
+    reviewStatus: 'Not Reviewed',
+    paymentStatus: 'External — Not Connected',
+    issues: [],
+  },
+  {
+    id: 'INV-1003',
     fileName: 'apex_logistics_freight_442.pdf',
     vendorName: 'Apex Freight & Logistics',
     invoiceNumber: 'AF-442',
@@ -52,14 +67,14 @@ const INITIAL_SAMPLE_INVOICES = [
     ],
   },
   {
-    id: 'INV-1003',
+    id: 'INV-1004',
     fileName: 'scan_blurry_receipt_09.jpg',
-    vendorName: 'Vanguard Cloud Hosting',
+    vendorName: 'Vanguard Infotech India',
     invoiceNumber: 'MISSING',
     invoiceDate: '2026-11-30',
     dueDate: '2026-12-30',
-    currency: 'USD',
-    totalAmount: 890.0,
+    currency: 'INR',
+    totalAmount: 48200.0,
     processingStatus: 'COMPLETED',
     validationOutcome: 'NEEDS_HUMAN_REVIEW',
     reviewStatus: 'Not Reviewed',
@@ -72,7 +87,7 @@ const INITIAL_SAMPLE_INVOICES = [
     ],
   },
   {
-    id: 'INV-1004',
+    id: 'INV-1005',
     fileName: 'corrupt_scan_archive.pdf',
     vendorName: 'Unknown Vendor',
     invoiceNumber: '—',
@@ -95,10 +110,16 @@ const INITIAL_SAMPLE_INVOICES = [
 
 function formatMoney(amount, currency = 'USD') {
   if (amount === null || amount === undefined || Number.isNaN(amount)) return '—';
-  return new Intl.NumberFormat('en-US', {
-    style: 'currency',
-    currency,
-  }).format(amount);
+  const code = (currency || 'USD').toUpperCase();
+  const locale = code === 'INR' ? 'en-IN' : 'en-US';
+  try {
+    return new Intl.NumberFormat(locale, {
+      style: 'currency',
+      currency: code,
+    }).format(amount);
+  } catch {
+    return `${code} ${Number(amount).toFixed(2)}`;
+  }
 }
 
 export default function App() {
@@ -118,6 +139,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [vendorFilter, setVendorFilter] = useState('ALL');
+  const [currencyFilter, setCurrencyFilter] = useState('ALL');
   const [dateFrom, setDateFrom] = useState('');
   const [minAmount, setMinAmount] = useState('');
   const [selectedInvoice, setSelectedInvoice] = useState(null);
@@ -152,17 +174,18 @@ export default function App() {
       }
 
       if (vendorFilter !== 'ALL' && inv.vendorName !== vendorFilter) return false;
+      if (currencyFilter !== 'ALL' && inv.currency !== currencyFilter) return false;
       if (dateFrom && inv.invoiceDate !== '—' && inv.invoiceDate < dateFrom) return false;
       if (minAmount !== '' && inv.totalAmount < Number(minAmount)) return false;
 
       if (searchQuery.trim() !== '') {
         const q = searchQuery.toLowerCase();
-        const haystack = `${inv.vendorName} ${inv.invoiceNumber} ${inv.fileName}`.toLowerCase();
+        const haystack = `${inv.vendorName} ${inv.invoiceNumber} ${inv.fileName} ${inv.currency}`.toLowerCase();
         if (!haystack.includes(q)) return false;
       }
       return true;
     });
-  }, [invoices, statusFilter, vendorFilter, dateFrom, minAmount, searchQuery]);
+  }, [invoices, statusFilter, vendorFilter, currencyFilter, dateFrom, minAmount, searchQuery]);
 
   function handleFilesSelected(fileList) {
     const rawFiles = Array.from(fileList || []);
@@ -208,8 +231,8 @@ export default function App() {
       invoiceNumber: 'QUEUED',
       invoiceDate: new Date().toISOString().slice(0, 10),
       dueDate: '—',
-      currency: 'USD',
-      totalAmount: 0,
+      currency: 'AUTO',
+      totalAmount: null,
       processingStatus: 'QUEUED',
       validationOutcome: 'PENDING',
       reviewStatus: 'Not Reviewed',
@@ -278,7 +301,7 @@ export default function App() {
           <div>
             <h1 className="brand-title">The Invoice That Almost Got Paid</h1>
             <p className="brand-subtitle">
-              SmartDocs Pre-Payment Verification Desk — Automated extraction & arithmetic audit before human approval
+              SmartDocs Pre-Payment Verification Desk — Multi-currency (INR ₹ / USD $) extraction & arithmetic audit before human approval
             </p>
           </div>
           <div className="safety-pill" role="note">
@@ -390,7 +413,7 @@ export default function App() {
               Drag & drop up to 300 invoices here, or click to select files in one action
             </p>
             <p className="dropzone-hint">
-              Supported: PDF, PNG, JPG, JPEG (max 10 MB per file). Large batches of 200–300 files process in steady waves so this page never freezes.
+              Supported: PDF, PNG, JPG, JPEG (max 10 MB per file). Automatically detects INR (₹), USD ($), and other currencies.
             </p>
           </div>
 
@@ -474,6 +497,17 @@ export default function App() {
 
             <select
               className="select"
+              aria-label="Filter by currency"
+              value={currencyFilter}
+              onChange={(e) => setCurrencyFilter(e.target.value)}
+            >
+              <option value="ALL">All Currencies (INR / USD)</option>
+              <option value="INR">INR (₹ Indian Rupee)</option>
+              <option value="USD">USD ($ US Dollar)</option>
+            </select>
+
+            <select
+              className="select"
               aria-label="Filter by vendor"
               value={vendorFilter}
               onChange={(e) => setVendorFilter(e.target.value)}
@@ -493,21 +527,13 @@ export default function App() {
               onChange={(e) => setDateFrom(e.target.value)}
             />
 
-            <input
-              type="number"
-              className="input"
-              placeholder="Min amount"
-              aria-label="Minimum invoice amount"
-              value={minAmount}
-              onChange={(e) => setMinAmount(e.target.value)}
-            />
-
             <button
               type="button"
               className="btn btn-secondary"
               onClick={() => {
                 setSearchQuery('');
                 setStatusFilter('ALL');
+                setCurrencyFilter('ALL');
                 setVendorFilter('ALL');
                 setDateFrom('');
                 setMinAmount('');
@@ -531,6 +557,7 @@ export default function App() {
                     <th>Vendor</th>
                     <th>Invoice #</th>
                     <th>Invoice Date</th>
+                    <th>Currency</th>
                     <th className="text-right">Total Due</th>
                     <th>Review Status</th>
                     <th>Payment Status</th>
@@ -549,6 +576,7 @@ export default function App() {
                       </td>
                       <td className="mono">{inv.invoiceNumber}</td>
                       <td className="mono">{inv.invoiceDate}</td>
+                      <td className="mono">{inv.currency}</td>
                       <td className="mono text-right">
                         {formatMoney(inv.totalAmount, inv.currency)}
                       </td>
