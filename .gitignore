@@ -1,0 +1,48 @@
+﻿# Environment variables & secrets
+.env
+.env.local
+.env.*.local
+*.key
+*.pem
+application-local.properties
+application-local.yml
+
+# Uploaded invoice files & local storage
+uploads/
+backend/uploads/
+tmp/
+temp/
+
+# Frontend (React / Node)
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/build/
+.vite/
+*.tsbuildinfo
+
+# Backend (Java / Spring Boot / Maven / Gradle)
+target/
+backend/target/
+.gradle/
+build/
+backend/build/
+*.jar
+*.war
+*.class
+
+# Logs & OS files
+*.log
+logs/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE & Editor local settings
+.idea/
+*.iml
+.vscode/*
+!.vscode/extensions.json
+.settings/
+.classpath
+.project
