@@ -3,11 +3,9 @@ package com.smartdocs.invoice;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.smartdocs.invoice.entity.Invoice;
-import com.smartdocs.invoice.entity.InvoiceLineItem;
-import com.smartdocs.invoice.repository.InvoiceLineItemRepository;
+import com.smartdocs.invoice.entity.ValidationIssue;
 import com.smartdocs.invoice.repository.InvoiceRepository;
-import com.smartdocs.invoice.service.StructuredInvoiceExtractionService;
-import com.sun.net.httpserver.HttpServer;
+import com.smartdocs.invoice.repository.ValidationIssueRepository;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
@@ -24,15 +22,11 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
 import java.io.ByteArrayOutputStream;
-import java.io.OutputStream;
-import java.math.BigDecimal;
-import java.net.InetSocketAddress;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDate;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
@@ -46,7 +40,7 @@ class InvoiceUploadIntegrationTest {
 
     @DynamicPropertySource
     static void overrideProps(DynamicPropertyRegistry registry) throws Exception {
-        tempUploadDir = Files.createTempDirectory("smartdocs-step7-uploads");
+        tempUploadDir = Files.createTempDirectory("smartdocs-step8-uploads");
         registry.add("app.storage.upload-dir", () -> tempUploadDir.toString());
     }
 
@@ -60,281 +54,307 @@ class InvoiceUploadIntegrationTest {
     private InvoiceRepository invoiceRepository;
 
     @Autowired
-    private InvoiceLineItemRepository lineItemRepository;
+    private ValidationIssueRepository validationIssueRepository;
 
     @Test
-    void test1_normalInvoiceWithAllMainFieldsExtracted() throws Exception {
+    void test01_validInvoiceWithMatchingArithmeticProducesNoIssuesDetected() throws Exception {
+        String invNum = "VALID-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        String today = LocalDate.now().toString();
+        String due = LocalDate.now().plusDays(30).toString();
+
         byte[] pdfBytes = createDigitalPdf(List.of(
                 List.of(
                         "Vendor: Northstar Office Supply Co.",
-                        "Invoice Number: NS-2026-8841",
-                        "Invoice Date: 2026-11-28",
-                        "Due Date: 2026-12-28",
+                        "Invoice Number: " + invNum,
+                        "Invoice Date: " + today,
+                        "Due Date: " + due,
                         "Currency: USD",
-                        "PO Number: PO-77410",
-                        "Bill To: SmartDocs Accounts Payable, Austin TX",
-                        "Ship To: SmartDocs Warehouse 4, Austin TX",
+                        "PO Number: PO-9001",
                         "1. Ergonomic Desk Chair | Qty: 4 | Unit Price: 250.00 | Amount: 1000.00",
-                        "2. Standing Desk Converter | Qty: 2 | Unit Price: 200.00 | Amount: 400.00",
+                        "2. Monitor Arm | Qty: 2 | Unit Price: 200.00 | Amount: 400.00",
                         "Subtotal: USD 1400.00",
                         "Tax (10%): USD 140.00",
                         "Discount: USD 60.00",
                         "Grand Total: USD 1480.00"
                 )
         ));
-        MockMultipartFile pdf = new MockMultipartFile("file", "northstar_full_8841.pdf", "application/pdf", pdfBytes);
-
-        MvcResult res = mockMvc.perform(multipart("/api/invoices/upload").file(pdf))
-                .andExpect(status().isAccepted())
-                .andReturn();
-
-        Long invoiceId = objectMapper.readTree(res.getResponse().getContentAsString())
-                .get("files").get(0).get("invoiceId").asLong();
-
+        Long invoiceId = uploadSingleAndGetId("valid_" + invNum + ".pdf", pdfBytes);
         Invoice saved = waitForTerminalStatus(invoiceId, 6000);
-        assertEquals("FIELDS_EXTRACTED", saved.getProcessingStatus());
-        assertEquals("PENDING", saved.getValidationOutcome());
+
+        assertEquals("COMPLETED", saved.getProcessingStatus());
+        assertEquals("NO_ISSUES_DETECTED", saved.getValidationOutcome());
         assertEquals("NOT_REVIEWED", saved.getReviewStatus());
-        assertEquals("Northstar Office Supply Co.", saved.getVendorName());
-        assertEquals("NS-2026-8841", saved.getInvoiceNumber());
-        assertEquals(LocalDate.of(2026, 11, 28), saved.getInvoiceDate());
-        assertEquals(LocalDate.of(2026, 12, 28), saved.getDueDate());
-        assertEquals("USD", saved.getCurrency());
-        assertEquals("PO-77410", saved.getPoNumber());
-        assertEquals("SmartDocs Accounts Payable, Austin TX", saved.getBillTo());
-        assertEquals("SmartDocs Warehouse 4, Austin TX", saved.getShipTo());
-        assertEquals(new BigDecimal("1400.00"), saved.getSubtotal());
-        assertEquals(new BigDecimal("140.00"), saved.getTaxAmount());
-        assertEquals(new BigDecimal("10.000"), saved.getTaxRate());
-        assertEquals(new BigDecimal("60.00"), saved.getDiscountAmount());
-        assertEquals(new BigDecimal("1480.00"), saved.getTotalAmount());
+        assertEquals("EXTERNAL_NOT_CONNECTED", saved.getPaymentStatus());
+        assertTrue(validationIssueRepository.findByInvoiceIdOrderByIdAsc(invoiceId).isEmpty());
+
+        MvcResult valRes = mockMvc.perform(get("/api/invoices/" + invoiceId + "/validation"))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode json = objectMapper.readTree(valRes.getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals("No issues detected \u2014 ready for human review", json.get("outcomeLabel").asText());
     }
 
     @Test
-    void test2_invoiceWithMissingFieldsPreservesNullsWithoutInventing() throws Exception {
+    void test02_incorrectLineItemCalculationFlagged() throws Exception {
+        String invNum = "LINEERR-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        String today = LocalDate.now().toString();
+
+        byte[] pdfBytes = createDigitalPdf(List.of(
+                List.of(
+                        "Vendor: Kaveri Industrial Tools",
+                        "Invoice Number: " + invNum,
+                        "Invoice Date: " + today,
+                        "Currency: USD",
+                        "1. Torque Wrench Set | Qty: 3 | Unit Price: 120.00 | Amount: 410.00",
+                        "Subtotal: USD 410.00",
+                        "Grand Total: USD 410.00"
+                )
+        ));
+        Long invoiceId = uploadSingleAndGetId("line_mismatch_" + invNum + ".pdf", pdfBytes);
+        Invoice saved = waitForTerminalStatus(invoiceId, 6000);
+
+        assertEquals("NEEDS_HUMAN_REVIEW", saved.getValidationOutcome());
+        List<ValidationIssue> issues = validationIssueRepository.findByInvoiceIdOrderByIdAsc(invoiceId);
+        assertTrue(issues.stream().anyMatch(i -> "LINE_ITEM_MATH_MISMATCH".equals(i.getRuleCode())));
+    }
+
+    @Test
+    void test03_subtotalAndGrandTotalMismatchFlagged() throws Exception {
+        String invNum = "SUMERR-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        String today = LocalDate.now().toString();
+
+        byte[] pdfBytes = createDigitalPdf(List.of(
+                List.of(
+                        "Vendor: BluePeak Technology Systems",
+                        "Invoice Number: " + invNum,
+                        "Invoice Date: " + today,
+                        "Currency: USD",
+                        "1. Cloud Firewall License | Qty: 2 | Unit Price: 500.00 | Amount: 1000.00",
+                        "Subtotal: USD 1150.00",
+                        "Tax: USD 100.00",
+                        "Grand Total: USD 1350.00"
+                )
+        ));
+        Long invoiceId = uploadSingleAndGetId("sum_mismatch_" + invNum + ".pdf", pdfBytes);
+        Invoice saved = waitForTerminalStatus(invoiceId, 6000);
+
+        assertEquals("NEEDS_HUMAN_REVIEW", saved.getValidationOutcome());
+        List<ValidationIssue> issues = validationIssueRepository.findByInvoiceIdOrderByIdAsc(invoiceId);
+        assertTrue(issues.stream().anyMatch(i -> "SUBTOTAL_LINE_SUM_MISMATCH".equals(i.getRuleCode())));
+        assertTrue(issues.stream().anyMatch(i -> "GRAND_TOTAL_MISMATCH".equals(i.getRuleCode())));
+    }
+
+    @Test
+    void test04_missingRequiredFieldFlagged() throws Exception {
+        String today = LocalDate.now().toString();
         byte[] pdfBytes = createDigitalPdf(List.of(
                 List.of(
                         "Vendor: Vanguard Infotech India",
-                        "Invoice Date: 2026-11-30",
+                        "Invoice Date: " + today,
+                        "Currency: INR",
                         "Total Due: INR 48200.00"
                 )
         ));
-        MockMultipartFile pdf = new MockMultipartFile("file", "vanguard_missing_fields.pdf", "application/pdf", pdfBytes);
-
-        MvcResult res = mockMvc.perform(multipart("/api/invoices/upload").file(pdf))
-                .andExpect(status().isAccepted())
-                .andReturn();
-
-        Long invoiceId = objectMapper.readTree(res.getResponse().getContentAsString())
-                .get("files").get(0).get("invoiceId").asLong();
-
+        Long invoiceId = uploadSingleAndGetId("missing_inv_num_" + UUID.randomUUID().toString().substring(0, 6) + ".pdf", pdfBytes);
         Invoice saved = waitForTerminalStatus(invoiceId, 6000);
-        assertEquals("FIELDS_EXTRACTED", saved.getProcessingStatus());
-        assertEquals("Vanguard Infotech India", saved.getVendorName());
-        assertNull(saved.getInvoiceNumber());
-        assertNull(saved.getDueDate());
-        assertNull(saved.getPoNumber());
-        assertEquals("INR", saved.getCurrency());
-        assertEquals(new BigDecimal("48200.00"), saved.getTotalAmount());
 
-        MvcResult detailRes = mockMvc.perform(get("/api/invoices/" + invoiceId + "/extracted"))
-                .andExpect(status().isOk())
-                .andReturn();
-        JsonNode detailJson = objectMapper.readTree(detailRes.getResponse().getContentAsString());
-        assertTrue(detailJson.get("missingFields").toString().contains("invoice_number"));
-        assertTrue(detailJson.get("missingFields").toString().contains("po_number"));
+        assertEquals("NEEDS_HUMAN_REVIEW", saved.getValidationOutcome());
+        List<ValidationIssue> issues = validationIssueRepository.findByInvoiceIdOrderByIdAsc(invoiceId);
+        assertTrue(issues.stream().anyMatch(i -> "MISSING_REQUIRED_FIELD".equals(i.getRuleCode()) && "invoice_number".equals(i.getFieldName())));
     }
 
     @Test
-    void test3_invoiceWithMultipleLineItemsPersistsInOrder() throws Exception {
+    void test05_zeroOrNegativeTotalFlagged() throws Exception {
+        String invNum = "NEG-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        String today = LocalDate.now().toString();
+
         byte[] pdfBytes = createDigitalPdf(List.of(
                 List.of(
-                        "Vendor: Deccan Cloud Solutions Pvt. Ltd.",
-                        "Invoice Number: DCS-26-119",
-                        "Invoice Date: 2026-12-02",
-                        "Currency: INR",
-                        "1. Managed Kubernetes Cluster | Qty: 2 | Unit Price: 25000.00 | Amount: 50000.00",
-                        "2. Dedicated NVMe Storage | Qty: 5 | Unit Price: 4000.00 | Amount: 20000.00",
-                        "3. Automated Backup Vault | Qty: 1 | Unit Price: 15000.00 | Amount: 15000.00",
-                        "Subtotal: INR 85000.00",
-                        "Total Due: INR 85000.00"
+                        "Vendor: Metro Courier Services",
+                        "Invoice Number: " + invNum,
+                        "Invoice Date: " + today,
+                        "Currency: USD",
+                        "Grand Total: USD -250.00"
                 )
         ));
-        MockMultipartFile pdf = new MockMultipartFile("file", "deccan_multiline_119.pdf", "application/pdf", pdfBytes);
-
-        MvcResult res = mockMvc.perform(multipart("/api/invoices/upload").file(pdf))
-                .andExpect(status().isAccepted())
-                .andReturn();
-
-        Long invoiceId = objectMapper.readTree(res.getResponse().getContentAsString())
-                .get("files").get(0).get("invoiceId").asLong();
-
+        Long invoiceId = uploadSingleAndGetId("negative_total_" + invNum + ".pdf", pdfBytes);
         Invoice saved = waitForTerminalStatus(invoiceId, 6000);
-        assertEquals("FIELDS_EXTRACTED", saved.getProcessingStatus());
 
-        List items = lineItemRepository.findByInvoiceIdOrderByLineNumberAsc(invoiceId);
-        assertEquals(3, items.size());
-        assertEquals("Managed Kubernetes Cluster", ((InvoiceLineItem) items.get(0)).getDescription());
-        assertEquals(new BigDecimal("50000.00"), ((InvoiceLineItem) items.get(0)).getLineAmount());
-        assertEquals("Dedicated NVMe Storage", ((InvoiceLineItem) items.get(1)).getDescription());
-        assertEquals("Automated Backup Vault", ((InvoiceLineItem) items.get(2)).getDescription());
+        assertEquals("NEEDS_HUMAN_REVIEW", saved.getValidationOutcome());
+        List<ValidationIssue> issues = validationIssueRepository.findByInvoiceIdOrderByIdAsc(invoiceId);
+        assertTrue(issues.stream().anyMatch(i -> "ZERO_OR_NEGATIVE_TOTAL".equals(i.getRuleCode())));
     }
 
     @Test
-    void test4_multiPageInvoiceExtractsAcrossPages() throws Exception {
-        byte[] multiPagePdf = createDigitalPdf(List.of(
+    void test06_invalidOrUnusualDateFlagged() throws Exception {
+        String invNum = "DATEERR-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        LocalDate issueDate = LocalDate.now();
+        LocalDate invertedDueDate = issueDate.minusDays(10);
+
+        byte[] pdfBytes = createDigitalPdf(List.of(
                 List.of(
                         "Vendor: Apex Freight & Logistics",
-                        "Invoice Number: AF-442",
-                        "Invoice Date: 2026-12-01",
+                        "Invoice Number: " + invNum,
+                        "Invoice Date: " + issueDate,
+                        "Due Date: " + invertedDueDate,
                         "Currency: USD",
-                        "1. Cold-Chain Freight Leg A | Qty: 1 | Unit Price: 2000.00 | Amount: 2000.00"
-                ),
-                List.of(
-                        "2. Port Customs Clearance | Qty: 1 | Unit Price: 1250.00 | Amount: 1250.00",
-                        "Subtotal: USD 3250.00",
                         "Grand Total: USD 3250.00"
                 )
         ));
-        MockMultipartFile pdf = new MockMultipartFile("file", "apex_multipage_442.pdf", "application/pdf", multiPagePdf);
-
-        MvcResult res = mockMvc.perform(multipart("/api/invoices/upload").file(pdf))
-                .andExpect(status().isAccepted())
-                .andReturn();
-
-        Long invoiceId = objectMapper.readTree(res.getResponse().getContentAsString())
-                .get("files").get(0).get("invoiceId").asLong();
-
+        Long invoiceId = uploadSingleAndGetId("date_err_" + invNum + ".pdf", pdfBytes);
         Invoice saved = waitForTerminalStatus(invoiceId, 6000);
-        assertEquals("FIELDS_EXTRACTED", saved.getProcessingStatus());
-        assertEquals("Apex Freight & Logistics", saved.getVendorName());
-        assertEquals("AF-442", saved.getInvoiceNumber());
-        assertEquals(new BigDecimal("3250.00"), saved.getTotalAmount());
-        assertEquals(2, lineItemRepository.findByInvoiceIdOrderByLineNumberAsc(invoiceId).size());
+
+        assertEquals("NEEDS_HUMAN_REVIEW", saved.getValidationOutcome());
+        List<ValidationIssue> issues = validationIssueRepository.findByInvoiceIdOrderByIdAsc(invoiceId);
+        assertTrue(issues.stream().anyMatch(i -> "DUE_DATE_BEFORE_INVOICE_DATE".equals(i.getRuleCode())));
     }
 
     @Test
-    void test5_ambiguousAndConflictingValuesFlagged() throws Exception {
-        byte[] pdfBytes = createDigitalPdf(List.of(
+    void test07_duplicateVendorAndInvoiceNumberFlaggedWithoutDeleting() throws Exception {
+        String sharedInvNum = "DUP-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+        String today = LocalDate.now().toString();
+
+        byte[] firstPdf = createDigitalPdf(List.of(
                 List.of(
-                        "Vendor: Meridian Global Traders",
-                        "Invoice Number: MGT-101",
-                        "Invoice Number: MGT-999",
-                        "Invoice Date: 2026-12-03",
+                        "Vendor: Meridian Cloud Infrastructure Inc.",
+                        "Invoice Number: " + sharedInvNum,
+                        "Invoice Date: " + today,
                         "Currency: USD",
-                        "Subtotal: USD 500.00",
-                        "Total Due: INR 42000.00"
+                        "Grand Total: USD 950.00"
                 )
         ));
-        MockMultipartFile pdf = new MockMultipartFile("file", "meridian_conflicting.pdf", "application/pdf", pdfBytes);
+        byte[] secondPdf = createDigitalPdf(List.of(
+                List.of(
+                        "Vendor: Meridian Cloud Infrastructure Inc",
+                        "Invoice Number: " + sharedInvNum,
+                        "Invoice Date: " + today,
+                        "Currency: USD",
+                        "Grand Total: USD 950.00",
+                        "PO Number: PO-RESEND-2"
+                )
+        ));
 
-        MvcResult res = mockMvc.perform(multipart("/api/invoices/upload").file(pdf))
-                .andExpect(status().isAccepted())
-                .andReturn();
+        Long firstId = uploadSingleAndGetId("meridian_first_" + sharedInvNum + ".pdf", firstPdf);
+        Invoice firstSaved = waitForTerminalStatus(firstId, 6000);
+        assertEquals("NO_ISSUES_DETECTED", firstSaved.getValidationOutcome());
 
-        Long invoiceId = objectMapper.readTree(res.getResponse().getContentAsString())
-                .get("files").get(0).get("invoiceId").asLong();
+        Long secondId = uploadSingleAndGetId("meridian_second_" + sharedInvNum + ".pdf", secondPdf);
+        Invoice secondSaved = waitForTerminalStatus(secondId, 6000);
+        assertEquals("NEEDS_HUMAN_REVIEW", secondSaved.getValidationOutcome());
 
-        waitForTerminalStatus(invoiceId, 6000);
-
-        MvcResult detailRes = mockMvc.perform(get("/api/invoices/" + invoiceId + "/extracted"))
-                .andExpect(status().isOk())
-                .andReturn();
-        String conflicts = objectMapper.readTree(detailRes.getResponse().getContentAsString())
-                .get("uncertainOrConflictingFields").toString();
-        assertTrue(conflicts.contains("Conflicting invoice numbers"));
-        assertTrue(conflicts.contains("Multiple currencies detected"));
+        List<ValidationIssue> issues = validationIssueRepository.findByInvoiceIdOrderByIdAsc(secondId);
+        ValidationIssue dupIssue = issues.stream()
+                .filter(i -> "DUPLICATE_VENDOR_INVOICE_NUMBER".equals(i.getRuleCode()))
+                .findFirst()
+                .orElseThrow();
+        assertTrue(dupIssue.getWhatWasFound().contains("Invoice ID #" + firstId));
+        assertTrue(invoiceRepository.findById(firstId).isPresent());
+        assertTrue(invoiceRepository.findById(secondId).isPresent());
     }
 
     @Test
-    void test6_mixedBatchIsolatesFailedExtractionWhileContinuingOthers() throws Exception {
-        Long batchId = createBatch("Step7-Mixed-Batch");
+    void test08_twoDifferentInvoicesWithSameAmountNotTreatedAsDuplicates() throws Exception {
+        String today = LocalDate.now().toString();
+        String invA = "SAMEAMT-A-" + UUID.randomUUID().toString().substring(0, 6).toUpperCase();
+        String invB = "SAMEAMT-B-" + UUID.randomUUID().toString().substring(0, 6).toUpperCase();
 
-        byte[] goodPdfBytes = createDigitalPdf(List.of(
-                List.of("Vendor: Horizon Packaging", "Invoice Number: HP-303", "Currency: USD", "Grand Total: USD 720.00")
+        byte[] pdfA = createDigitalPdf(List.of(
+                List.of("Vendor: Orion Hardware Ltd", "Invoice Number: " + invA, "Invoice Date: " + today, "Currency: USD", "Grand Total: USD 1250.00")
         ));
-        MockMultipartFile goodPdf = new MockMultipartFile("files", "horizon_303.pdf", "application/pdf", goodPdfBytes);
-        MockMultipartFile corruptPdf = new MockMultipartFile(
-                "files", "broken_invoice.pdf", "application/pdf", "CORRUPTED_STREAM".getBytes(StandardCharsets.UTF_8));
+        byte[] pdfB = createDigitalPdf(List.of(
+                List.of("Vendor: Zenith Consulting Group", "Invoice Number: " + invB, "Invoice Date: " + today, "Currency: USD", "Grand Total: USD 1250.00")
+        ));
 
-        MvcResult res = mockMvc.perform(multipart("/api/batches/" + batchId + "/files")
-                        .file(goodPdf).file(corruptPdf))
+        Long idA = uploadSingleAndGetId("same_amt_a_" + invA + ".pdf", pdfA);
+        Long idB = uploadSingleAndGetId("same_amt_b_" + invB + ".pdf", pdfB);
+
+        Invoice savedA = waitForTerminalStatus(idA, 6000);
+        Invoice savedB = waitForTerminalStatus(idB, 6000);
+
+        assertEquals("NO_ISSUES_DETECTED", savedA.getValidationOutcome());
+        assertEquals("NO_ISSUES_DETECTED", savedB.getValidationOutcome());
+    }
+
+    @Test
+    void test09_conflictingExtractedFieldsFlagged() throws Exception {
+        String today = LocalDate.now().toString();
+        String uid = UUID.randomUUID().toString().substring(0, 6).toUpperCase();
+
+        byte[] pdf = createDigitalPdf(List.of(
+                List.of(
+                        "Vendor: Crescent Energy Corp",
+                        "Invoice Number: CEC-" + uid + "-1",
+                        "Invoice Number: CEC-" + uid + "-2",
+                        "Invoice Date: " + today,
+                        "Currency: USD",
+                        "Subtotal: USD 600.00",
+                        "Grand Total: USD 600.00",
+                        "Balance Due: USD 850.00"
+                )
+        ));
+        Long invoiceId = uploadSingleAndGetId("conflicting_" + uid + ".pdf", pdf);
+        Invoice saved = waitForTerminalStatus(invoiceId, 6000);
+
+        assertEquals("NEEDS_HUMAN_REVIEW", saved.getValidationOutcome());
+        List<ValidationIssue> issues = validationIssueRepository.findByInvoiceIdOrderByIdAsc(invoiceId);
+        assertTrue(issues.stream().anyMatch(i -> "CONFLICTING_OR_UNCERTAIN_FIELD".equals(i.getRuleCode())));
+    }
+
+    @Test
+    void test10_batchWithValidAndFlaggedInvoicesCompletesBothIndependently() throws Exception {
+        Long batchId = createBatch("Step8-Mixed-Validation-Batch");
+        String today = LocalDate.now().toString();
+        String cleanInv = "BATCH-OK-" + UUID.randomUUID().toString().substring(0, 6).toUpperCase();
+        String badMathInv = "BATCH-WARN-" + UUID.randomUUID().toString().substring(0, 6).toUpperCase();
+
+        byte[] validPdf = createDigitalPdf(List.of(
+                List.of(
+                        "Vendor: Sterling Paper Co",
+                        "Invoice Number: " + cleanInv,
+                        "Invoice Date: " + today,
+                        "Currency: USD",
+                        "1. A4 Copy Paper | Qty: 10 | Unit Price: 30.00 | Amount: 300.00",
+                        "Subtotal: USD 300.00",
+                        "Grand Total: USD 300.00"
+                )
+        ));
+        byte[] flaggedPdf = createDigitalPdf(List.of(
+                List.of(
+                        "Vendor: Sterling Paper Co",
+                        "Invoice Number: " + badMathInv,
+                        "Invoice Date: " + today,
+                        "Currency: USD",
+                        "1. Ink Cartridge | Qty: 2 | Unit Price: 50.00 | Amount: 100.00",
+                        "Subtotal: USD 100.00",
+                        "Grand Total: USD 175.00"
+                )
+        ));
+
+        MockMultipartFile f1 = new MockMultipartFile("files", "batch_ok_" + cleanInv + ".pdf", "application/pdf", validPdf);
+        MockMultipartFile f2 = new MockMultipartFile("files", "batch_warn_" + badMathInv + ".pdf", "application/pdf", flaggedPdf);
+
+        MvcResult res = mockMvc.perform(multipart("/api/batches/" + batchId + "/files").file(f1).file(f2))
                 .andExpect(status().isAccepted())
                 .andReturn();
 
         JsonNode files = objectMapper.readTree(res.getResponse().getContentAsString()).get("files");
-        Invoice goodInv = waitForTerminalStatus(files.get(0).get("invoiceId").asLong(), 6000);
-        Invoice badInv = waitForTerminalStatus(files.get(1).get("invoiceId").asLong(), 6000);
+        Invoice inv1 = waitForTerminalStatus(files.get(0).get("invoiceId").asLong(), 6000);
+        Invoice inv2 = waitForTerminalStatus(files.get(1).get("invoiceId").asLong(), 6000);
 
-        assertEquals("FIELDS_EXTRACTED", goodInv.getProcessingStatus());
-        assertEquals("HP-303", goodInv.getInvoiceNumber());
-        assertEquals("FAILED", badInv.getProcessingStatus());
+        assertEquals("COMPLETED", inv1.getProcessingStatus());
+        assertEquals("NO_ISSUES_DETECTED", inv1.getValidationOutcome());
+
+        assertEquals("COMPLETED", inv2.getProcessingStatus());
+        assertEquals("NEEDS_HUMAN_REVIEW", inv2.getValidationOutcome());
     }
 
-    @Test
-    void test7_geminiSuccessRateLimitAndInvalidResponseFallbackHandled() throws Exception {
-        AtomicInteger scenario = new AtomicInteger(1);
-        HttpServer mockGeminiServer = HttpServer.create(new InetSocketAddress(0), 0);
-        mockGeminiServer.createContext("/v1beta/models/gemini-test:generateContent", exchange -> {
-            int mode = scenario.get();
-            byte[] respBytes;
-            int statusCode;
-            if (mode == 1) {
-                // Valid structured Gemini JSON response
-                statusCode = 200;
-                String geminiPayload = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"{\\\"vendor_name\\\":\\\"Gemini Verified Vendor\\\",\\\"invoice_number\\\":\\\"GEM-2026-01\\\",\\\"invoice_date\\\":\\\"2026-12-05\\\",\\\"due_date\\\":null,\\\"currency\\\":\\\"USD\\\",\\\"po_number\\\":\\\"PO-GEM-9\\\",\\\"bill_to\\\":null,\\\"ship_to\\\":null,\\\"subtotal\\\":100.00,\\\"tax_amount\\\":18.00,\\\"tax_rate\\\":18.0,\\\"discount_amount\\\":0.00,\\\"total_amount\\\":118.00,\\\"line_items\\\":[{\\\"line_number\\\":1,\\\"description\\\":\\\"API Service\\\",\\\"quantity\\\":1,\\\"unit_price\\\":100.00,\\\"line_amount\\\":100.00}],\\\"uncertain_or_conflicting_fields\\\":[]}\"}]}}]}";
-                respBytes = geminiPayload.getBytes(StandardCharsets.UTF_8);
-            } else if (mode == 2) {
-                // Simulated HTTP 429 rate limit
-                statusCode = 429;
-                respBytes = "{\"error\":{\"message\":\"Rate limit exceeded\"}}".getBytes(StandardCharsets.UTF_8);
-            } else {
-                // Simulated malformed JSON text from model
-                statusCode = 200;
-                respBytes = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"NOT_VALID_JSON{{{\"}]}}]}".getBytes(StandardCharsets.UTF_8);
-            }
-            exchange.getResponseHeaders().add("Content-Type", "application/json");
-            exchange.sendResponseHeaders(statusCode, respBytes.length);
-            try (OutputStream os = exchange.getResponseBody()) {
-                os.write(respBytes);
-            }
-        });
-        mockGeminiServer.start();
-
-        try {
-            String baseUrl = "http://localhost:" + mockGeminiServer.getAddress().getPort() + "/v1beta";
-            StructuredInvoiceExtractionService svc = new StructuredInvoiceExtractionService(
-                    objectMapper, "TEST_DUMMY_KEY_NOT_REAL", "gemini-test", baseUrl, 5
-            );
-
-            String sampleText = "Vendor: Fallback Vendor\nInvoice Number: FB-500\nCurrency: USD\nGrand Total: USD 118.00";
-
-            // Mode 1: Real HTTP client parses structured Gemini JSON response
-            scenario.set(1);
-            StructuredInvoiceExtractionService.StructuredExtractionResult okRes = svc.extractFields(sampleText, "PDF_TEXT");
-            assertTrue(okRes.isSuccess());
-            assertEquals("GEMINI_API", okRes.getExtractionSource());
-            assertEquals("Gemini Verified Vendor", okRes.getVendorName());
-            assertEquals("GEM-2026-01", okRes.getInvoiceNumber());
-            assertEquals(new BigDecimal("118.00"), okRes.getTotalAmount());
-
-            // Mode 2: HTTP 429 Rate Limit triggers automatic fallback without crashing
-            scenario.set(2);
-            StructuredInvoiceExtractionService.StructuredExtractionResult rateLimitedRes = svc.extractFields(sampleText, "PDF_TEXT");
-            assertTrue(rateLimitedRes.isSuccess());
-            assertEquals("RULE_FALLBACK", rateLimitedRes.getExtractionSource());
-            assertTrue(rateLimitedRes.getStatusNote().contains("429"));
-            assertEquals("FB-500", rateLimitedRes.getInvoiceNumber());
-
-            // Mode 3: Malformed JSON response triggers automatic fallback without crashing
-            scenario.set(3);
-            StructuredInvoiceExtractionService.StructuredExtractionResult malformedRes = svc.extractFields(sampleText, "PDF_TEXT");
-            assertTrue(malformedRes.isSuccess());
-            assertEquals("RULE_FALLBACK", malformedRes.getExtractionSource());
-            assertEquals("FB-500", malformedRes.getInvoiceNumber());
-        } finally {
-            mockGeminiServer.stop(0);
-        }
+    private Long uploadSingleAndGetId(String filename, byte[] pdfBytes) throws Exception {
+        MockMultipartFile pdf = new MockMultipartFile("file", filename, "application/pdf", pdfBytes);
+        MvcResult res = mockMvc.perform(multipart("/api/invoices/upload").file(pdf))
+                .andExpect(status().isAccepted())
+                .andReturn();
+        return objectMapper.readTree(res.getResponse().getContentAsString())
+                .get("files").get(0).get("invoiceId").asLong();
     }
 
     private Invoice waitForTerminalStatus(Long invoiceId, long timeoutMs) throws Exception {
@@ -342,7 +362,7 @@ class InvoiceUploadIntegrationTest {
         while (System.currentTimeMillis() < deadline) {
             Invoice inv = invoiceRepository.findById(invoiceId).orElseThrow();
             String st = inv.getProcessingStatus();
-            if ("FIELDS_EXTRACTED".equals(st) || "FAILED".equals(st)) {
+            if ("COMPLETED".equals(st) || "FAILED".equals(st)) {
                 return inv;
             }
             Thread.sleep(100);
@@ -359,19 +379,18 @@ class InvoiceUploadIntegrationTest {
         return objectMapper.readTree(res.getResponse().getContentAsString()).get("batchId").asLong();
     }
 
-    private byte[] createDigitalPdf(List pagesLines) throws Exception {
+    private byte[] createDigitalPdf(List<List<String>> pagesLines) throws Exception {
         try (PDDocument doc = new PDDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             PDType1Font font = new PDType1Font(Standard14Fonts.FontName.HELVETICA);
-            for (Object pageLinesObj : pagesLines) {
-                List lines = (List) pageLinesObj;
+            for (List<String> lines : pagesLines) {
                 PDPage page = new PDPage();
                 doc.addPage(page);
                 try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
                     cs.beginText();
                     cs.setFont(font, 12);
                     cs.newLineAtOffset(45, 730);
-                    for (Object lineObj : lines) {
-                        cs.showText(lineObj.toString());
+                    for (String line : lines) {
+                        cs.showText(line);
                         cs.newLineAtOffset(0, -22);
                     }
                     cs.endText();

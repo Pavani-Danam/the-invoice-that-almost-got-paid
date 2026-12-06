@@ -77,3 +77,37 @@
 ### Live HTTP, MySQL, and Website Verification
 - Uploaded scanned PNG `charminar_409.png` in Batch `Step7-Live-Structured-Check` and verified `GET /api/invoices/{id}/extracted` and MySQL `invoices` + `invoice_line_items` rows.
 - Verified live website running at `http://localhost:5173/`.
+
+## Step 8 — Deterministic Invoice Validation & Duplicate Detection (2026-12-06)
+### Implementation Summary
+- Created `ValidationIssue` entity and `ValidationIssueRepository` mapped to `validation_issues` in `database/schema.sql`, and added cross-invoice SHA-256 and invoice-number lookup queries to `InvoiceRepository`.
+- Created `InvoiceValidationService` executing all 10 deterministic Java checks with `±0.02` monetary rounding tolerance:
+  1. Missing required fields (`vendor_name`, `invoice_number`, `invoice_date`, `currency`, `total_amount`)
+  2. Line-item math (`quantity × unit_price == line_amount`)
+  3. Line-item sum reconciliation (`sum(line_amounts) == subtotal`)
+  4. Grand total reconciliation (`subtotal + tax - discount == total_amount`) & tax rate consistency
+  5. Zero, negative, or suspiciously high invoice totals
+  6. Future-anomalous, stale (>2 years), or inverted dates (`due_date < invoice_date`)
+  7. Duplicate vendor + invoice number detection (referencing prior invoice ID, filename, batch, total, and review status without matching on amount alone or deleting records)
+  8. Duplicate file SHA-256 content hash detection across batches
+  9. Missing/unreadable extraction indicators
+  10. Conflicting extracted values (multiple invoice numbers, currencies, or totals)
+- Connected `InvoiceValidationService` to `InvoiceUploadService` worker pipeline (`COMPLETED` with `NO_ISSUES_DETECTED` or `NEEDS_HUMAN_REVIEW`), keeping `reviewStatus = NOT_REVIEWED` and `paymentStatus = EXTERNAL_NOT_CONNECTED` (never auto-approving or marking paid).
+- Exposed `GET /api/invoices/{id}/validation` and `POST /api/invoices/{id}/revalidate` on `InvoiceController`.
+
+### Automated Integration Tests (`mvn test` — `InvoiceUploadIntegrationTest`)
+- Executed 10 integration tests against MySQL `smartdocs_invoices`:
+  1. Valid invoice with matching arithmetic (`NO_ISSUES_DETECTED`, `"No issues detected — ready for human review"`) — PASSED
+  2. Incorrect line-item calculation (`LINE_ITEM_MATH_MISMATCH`) — PASSED
+  3. Subtotal and grand total mismatch (`SUBTOTAL_LINE_SUM_MISMATCH`, `GRAND_TOTAL_MISMATCH`) — PASSED
+  4. Missing required field (`MISSING_REQUIRED_FIELD`) — PASSED
+  5. Zero or negative total (`ZERO_OR_NEGATIVE_TOTAL`) — PASSED
+  6. Inverted due date before invoice date (`DUE_DATE_BEFORE_INVOICE_DATE`) — PASSED
+  7. Duplicate vendor + invoice number (`DUPLICATE_VENDOR_INVOICE_NUMBER` preserving both records) — PASSED
+  8. Two different invoices with identical `$1,250.00` amount not falsely flagged as duplicates — PASSED
+  9. Conflicting extracted fields (`CONFLICTING_OR_UNCERTAIN_FIELD`) — PASSED
+  10. Mixed batch containing both valid (`NO_ISSUES_DETECTED`) and flagged (`NEEDS_HUMAN_REVIEW`) invoices completing independently — PASSED
+- Result: `Tests run: 10, Failures: 0, Errors: 0, Skipped: 0` (`BUILD SUCCESS`).
+
+### Live HTTP, MySQL, and Website Verification
+- Uploaded mixed Batch `Step8-Live-Validation-Check` (`golconda_valid_701.png` + `sfn_overcharge_882.png`), verified `GET /api/invoices/{id}/validation` responses and MySQL `invoices` + `validation_issues` rows, and confirmed the live website at `http://localhost:5173/`.

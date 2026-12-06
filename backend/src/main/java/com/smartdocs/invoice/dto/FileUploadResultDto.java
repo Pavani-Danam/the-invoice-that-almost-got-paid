@@ -9,6 +9,8 @@ public class FileUploadResultDto {
     private String extractionSource;
     private int extractedCharacterCount;
     private String validationOutcome;
+    private String validationOutcomeLabel;
+    private int validationIssueCount;
     private String reviewStatus;
     private String paymentStatus;
     private boolean accepted;
@@ -38,6 +40,12 @@ public class FileUploadResultDto {
 
     public String getValidationOutcome() { return validationOutcome; }
     public void setValidationOutcome(String validationOutcome) { this.validationOutcome = validationOutcome; }
+
+    public String getValidationOutcomeLabel() { return validationOutcomeLabel; }
+    public void setValidationOutcomeLabel(String validationOutcomeLabel) { this.validationOutcomeLabel = validationOutcomeLabel; }
+
+    public int getValidationIssueCount() { return validationIssueCount; }
+    public void setValidationIssueCount(int validationIssueCount) { this.validationIssueCount = validationIssueCount; }
 
     public String getReviewStatus() { return reviewStatus; }
     public void setReviewStatus(String reviewStatus) { this.reviewStatus = reviewStatus; }

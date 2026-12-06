@@ -14,11 +14,14 @@ public class BatchStatusResponseDto {
     private int processingCount;
     private int textExtractedCount;
     private int fieldsExtractedCount;
+    private int processedCount;
+    private int needsReviewCount;
+    private int noIssuesCount;
     private int failedCount;
     private int remainingCount;
     private Instant createdAt;
     private Instant updatedAt;
-    private List files = new ArrayList();
+    private List<FileUploadResultDto> files = new ArrayList<>();
 
     public Long getBatchId() { return batchId; }
     public void setBatchId(Long batchId) { this.batchId = batchId; }
@@ -47,6 +50,15 @@ public class BatchStatusResponseDto {
     public int getFieldsExtractedCount() { return fieldsExtractedCount; }
     public void setFieldsExtractedCount(int fieldsExtractedCount) { this.fieldsExtractedCount = fieldsExtractedCount; }
 
+    public int getProcessedCount() { return processedCount; }
+    public void setProcessedCount(int processedCount) { this.processedCount = processedCount; }
+
+    public int getNeedsReviewCount() { return needsReviewCount; }
+    public void setNeedsReviewCount(int needsReviewCount) { this.needsReviewCount = needsReviewCount; }
+
+    public int getNoIssuesCount() { return noIssuesCount; }
+    public void setNoIssuesCount(int noIssuesCount) { this.noIssuesCount = noIssuesCount; }
+
     public int getFailedCount() { return failedCount; }
     public void setFailedCount(int failedCount) { this.failedCount = failedCount; }
 
@@ -59,6 +71,6 @@ public class BatchStatusResponseDto {
     public Instant getUpdatedAt() { return updatedAt; }
     public void setUpdatedAt(Instant updatedAt) { this.updatedAt = updatedAt; }
 
-    public List getFiles() { return files; }
-    public void setFiles(List files) { this.files = files; }
+    public List<FileUploadResultDto> getFiles() { return files; }
+    public void setFiles(List<FileUploadResultDto> files) { this.files = files; }
 }

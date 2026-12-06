@@ -10,4 +10,6 @@ public interface InvoiceRepository extends JpaRepository<Invoice, Long> {
     List<Invoice> findByBatchIdOrderByIdAsc(Long batchId);
     Optional<Invoice> findFirstByBatchIdAndFileSha256(Long batchId, String fileSha256);
     long countByBatchIdAndProcessingStatus(Long batchId, String processingStatus);
+    List<Invoice> findByFileSha256AndIdNotOrderByIdAsc(String fileSha256, Long id);
+    List<Invoice> findByInvoiceNumberIgnoreCaseAndIdNotOrderByIdAsc(String invoiceNumber, Long id);
 }

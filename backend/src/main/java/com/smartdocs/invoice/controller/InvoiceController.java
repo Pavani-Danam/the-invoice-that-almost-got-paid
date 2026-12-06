@@ -4,6 +4,7 @@ import com.smartdocs.invoice.dto.BatchStatusResponseDto;
 import com.smartdocs.invoice.dto.FileUploadResultDto;
 import com.smartdocs.invoice.entity.UploadBatch;
 import com.smartdocs.invoice.service.InvoiceUploadService;
+import com.smartdocs.invoice.service.InvoiceValidationService;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -19,13 +20,15 @@ import java.util.Map;
 public class InvoiceController {
 
     private final InvoiceUploadService uploadService;
+    private final InvoiceValidationService validationService;
 
-    public InvoiceController(InvoiceUploadService uploadService) {
+    public InvoiceController(InvoiceUploadService uploadService, InvoiceValidationService validationService) {
         this.uploadService = uploadService;
+        this.validationService = validationService;
     }
 
     @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
-    public ResponseEntity uploadSingleInvoice(@RequestParam("file") MultipartFile file) {
+    public ResponseEntity<BatchStatusResponseDto> uploadSingleInvoice(@RequestParam("file") MultipartFile file) {
         UploadBatch batch = uploadService.createBatch("Single-Upload");
         BatchStatusResponseDto response = uploadService.uploadFilesToBatch(batch.getId(), List.of(file));
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(response);
@@ -33,18 +36,28 @@ public class InvoiceController {
 
     @GetMapping("/{id}/text")
     public ResponseEntity getExtractedText(@PathVariable Long id) {
-        Map details = uploadService.getInvoiceExtractionDetails(id);
+        Map<String, Object> details = uploadService.getInvoiceExtractionDetails(id);
         return ResponseEntity.ok(details);
     }
 
     @GetMapping("/{id}/extracted")
     public ResponseEntity getExtractedStructuredInvoice(@PathVariable Long id) {
-        Map details = uploadService.getInvoiceExtractionDetails(id);
+        Map<String, Object> details = uploadService.getInvoiceExtractionDetails(id);
         return ResponseEntity.ok(details);
     }
 
+    @GetMapping("/{id}/validation")
+    public ResponseEntity<InvoiceValidationService.ValidationSummary> getValidationFindings(@PathVariable Long id) {
+        return ResponseEntity.ok(validationService.getValidationSummary(id));
+    }
+
+    @PostMapping("/{id}/revalidate")
+    public ResponseEntity<InvoiceValidationService.ValidationSummary> revalidateInvoice(@PathVariable Long id) {
+        return ResponseEntity.ok(uploadService.revalidateInvoice(id));
+    }
+
     @PostMapping("/{id}/retry")
-    public ResponseEntity retryInvoice(@PathVariable Long id) {
+    public ResponseEntity<FileUploadResultDto> retryInvoice(@PathVariable Long id) {
         FileUploadResultDto result = uploadService.retryInvoice(id);
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(result);
     }

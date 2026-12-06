@@ -5,9 +5,11 @@ import com.smartdocs.invoice.dto.FileUploadResultDto;
 import com.smartdocs.invoice.entity.Invoice;
 import com.smartdocs.invoice.entity.InvoiceLineItem;
 import com.smartdocs.invoice.entity.UploadBatch;
+import com.smartdocs.invoice.entity.ValidationIssue;
 import com.smartdocs.invoice.repository.InvoiceLineItemRepository;
 import com.smartdocs.invoice.repository.InvoiceRepository;
 import com.smartdocs.invoice.repository.UploadBatchRepository;
+import com.smartdocs.invoice.repository.ValidationIssueRepository;
 import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -31,9 +33,9 @@ import java.util.concurrent.Executors;
 @Service
 public class InvoiceUploadService {
 
-    public static final long MAX_FILE_SIZE_BYTES = 10L * 1024L * 1024L; // 10 MB
-    private static final Set ALLOWED_EXTENSIONS = Set.of("pdf", "png", "jpg", "jpeg");
-    private static final Set ALLOWED_MIME_TYPES = Set.of(
+    public static final long MAX_FILE_SIZE_BYTES = 10L * 1024L * 1024L;
+    private static final Set<String> ALLOWED_EXTENSIONS = Set.of("pdf", "png", "jpg", "jpeg");
+    private static final Set<String> ALLOWED_MIME_TYPES = Set.of(
             "application/pdf",
             "image/png",
             "image/jpeg",
@@ -43,27 +45,33 @@ public class InvoiceUploadService {
     private final UploadBatchRepository batchRepository;
     private final InvoiceRepository invoiceRepository;
     private final InvoiceLineItemRepository lineItemRepository;
+    private final ValidationIssueRepository validationIssueRepository;
     private final DocumentTextExtractionService textExtractionService;
     private final StructuredInvoiceExtractionService structuredExtractionService;
+    private final InvoiceValidationService validationService;
     private final TransactionTemplate transactionTemplate;
     private final Path uploadRootDir;
     private final ExecutorService workerPool;
-    private final Map extractionNotesByInvoiceId = new ConcurrentHashMap();
+    private final Map<Long, Map<String, Object>> extractionNotesByInvoiceId = new ConcurrentHashMap<>();
 
     public InvoiceUploadService(
             UploadBatchRepository batchRepository,
             InvoiceRepository invoiceRepository,
             InvoiceLineItemRepository lineItemRepository,
+            ValidationIssueRepository validationIssueRepository,
             DocumentTextExtractionService textExtractionService,
             StructuredInvoiceExtractionService structuredExtractionService,
+            InvoiceValidationService validationService,
             TransactionTemplate transactionTemplate,
             @Value("${app.storage.upload-dir:uploads}") String uploadDir
     ) {
         this.batchRepository = batchRepository;
         this.invoiceRepository = invoiceRepository;
         this.lineItemRepository = lineItemRepository;
+        this.validationIssueRepository = validationIssueRepository;
         this.textExtractionService = textExtractionService;
         this.structuredExtractionService = structuredExtractionService;
+        this.validationService = validationService;
         this.transactionTemplate = transactionTemplate;
         this.uploadRootDir = Paths.get(uploadDir).toAbsolutePath().normalize();
         this.workerPool = Executors.newFixedThreadPool(4);
@@ -87,7 +95,7 @@ public class InvoiceUploadService {
         return batchRepository.save(batch);
     }
 
-    public BatchStatusResponseDto uploadFilesToBatch(Long batchId, List files) {
+    public BatchStatusResponseDto uploadFilesToBatch(Long batchId, List<MultipartFile> files) {
         UploadBatch batch = batchRepository.findById(batchId)
                 .orElseThrow(() -> new IllegalArgumentException("Batch not found: " + batchId));
 
@@ -95,20 +103,18 @@ public class InvoiceUploadService {
             throw new IllegalArgumentException("At least one invoice file must be provided.");
         }
 
-        List results = new ArrayList();
-        List queuedIdsToProcess = new ArrayList();
-        Set seenHashesInThisRequest = new HashSet();
+        List<FileUploadResultDto> results = new ArrayList<>();
+        List<Long> queuedIdsToProcess = new ArrayList<>();
+        Set<String> seenHashesInThisRequest = new HashSet<>();
 
-        for (Object fileObj : files) {
-            MultipartFile file = (MultipartFile) fileObj;
+        for (MultipartFile file : files) {
             FileUploadResultDto itemResult = handleSingleIncomingFile(batch, file, seenHashesInThisRequest, queuedIdsToProcess);
             results.add(itemResult);
         }
 
         refreshBatchCounters(batchId);
 
-        for (Object idObj : queuedIdsToProcess) {
-            Long invoiceId = (Long) idObj;
+        for (Long invoiceId : queuedIdsToProcess) {
             workerPool.submit(() -> processQueuedInvoice(invoiceId));
         }
 
@@ -120,8 +126,8 @@ public class InvoiceUploadService {
     private FileUploadResultDto handleSingleIncomingFile(
             UploadBatch batch,
             MultipartFile file,
-            Set seenHashesInThisRequest,
-            List queuedIdsToProcess
+            Set<String> seenHashesInThisRequest,
+            List<Long> queuedIdsToProcess
     ) {
         FileUploadResultDto dto = new FileUploadResultDto();
         String safeOriginalName = sanitizeOriginalFilename(file != null ? file.getOriginalFilename() : null);
@@ -162,9 +168,9 @@ public class InvoiceUploadService {
 
         dto.setFileSha256(sha256);
 
-        Optional existingSameFile = invoiceRepository.findFirstByBatchIdAndFileSha256(batch.getId(), sha256);
+        Optional<Invoice> existingSameFile = invoiceRepository.findFirstByBatchIdAndFileSha256(batch.getId(), sha256);
         if (seenHashesInThisRequest.contains(sha256) || existingSameFile.isPresent()) {
-            Invoice existing = (Invoice) existingSameFile.orElse(null);
+            Invoice existing = existingSameFile.orElse(null);
             dto.setInvoiceId(existing != null ? existing.getId() : null);
             dto.setAccepted(false);
             dto.setDuplicateInBatch(true);
@@ -172,6 +178,7 @@ public class InvoiceUploadService {
             dto.setExtractionSource(existing != null ? existing.getExtractionSource() : null);
             dto.setExtractedCharacterCount(existing != null && existing.getRawExtractedText() != null ? existing.getRawExtractedText().length() : 0);
             dto.setValidationOutcome(existing != null ? existing.getValidationOutcome() : "PENDING");
+            dto.setValidationOutcomeLabel(InvoiceValidationService.toHumanOutcomeLabel(dto.getValidationOutcome()));
             dto.setReviewStatus(existing != null ? existing.getReviewStatus() : "NOT_REVIEWED");
             dto.setPaymentStatus("EXTERNAL_NOT_CONNECTED");
             dto.setMessage("Duplicate file ignored: identical file content is already in this batch.");
@@ -214,7 +221,7 @@ public class InvoiceUploadService {
         Invoice saved = invoiceRepository.save(invoice);
 
         queuedIdsToProcess.add(saved.getId());
-        return mapInvoiceToResultDto(saved, true, false, "File uploaded and queued for extraction.");
+        return mapInvoiceToResultDto(saved, true, false, "File uploaded and queued for extraction and validation.");
     }
 
     private Invoice persistRejectedOrFailedRecord(
@@ -235,21 +242,15 @@ public class InvoiceUploadService {
         failed.setFileSha256(paddedHash);
         failed.setFileSizeBytes(Math.max(sizeBytes, 0L));
         failed.setProcessingStatus("FAILED");
-        failed.setValidationOutcome("PENDING");
+        failed.setValidationOutcome("FAILED");
         failed.setReviewStatus("NOT_REVIEWED");
         failed.setPaymentStatus("EXTERNAL_NOT_CONNECTED");
         failed.setErrorMessage(errorMessage);
         return invoiceRepository.save(failed);
     }
 
-    /**
-     * Step 6 + Step 7 worker pipeline:
-     * 1) Extract raw text via PDFBox / Tesseract OCR
-     * 2) Extract structured fields & line items via Gemini API (with automatic Rule Fallback)
-     * 3) Persist fields & line items while keeping validationOutcome = PENDING and reviewStatus = NOT_REVIEWED
-     */
     public void processQueuedInvoice(Long invoiceId) {
-        Map claimInfo = (Map) transactionTemplate.execute(status -> {
+        Map<String, Object> claimInfo = transactionTemplate.execute(status -> {
             Invoice inv = invoiceRepository.findById(invoiceId).orElse(null);
             if (inv == null || !"QUEUED".equals(inv.getProcessingStatus())) {
                 return null;
@@ -257,7 +258,7 @@ public class InvoiceUploadService {
             inv.setProcessingStatus("PROCESSING");
             invoiceRepository.save(inv);
 
-            Map info = new HashMap();
+            Map<String, Object> info = new HashMap<>();
             info.put("batchId", inv.getBatch() != null ? inv.getBatch().getId() : null);
             info.put("storedFilename", inv.getStoredFilename());
             info.put("originalFilename", inv.getOriginalFilename());
@@ -295,6 +296,7 @@ public class InvoiceUploadService {
                 inv.setRawExtractedText(null);
                 inv.setExtractionSource(null);
                 inv.setProcessingStatus("FAILED");
+                inv.setValidationOutcome("FAILED");
                 inv.setErrorMessage(textOutcome.getErrorMessage());
                 invoiceRepository.save(inv);
             });
@@ -307,18 +309,22 @@ public class InvoiceUploadService {
         StructuredInvoiceExtractionService.StructuredExtractionResult fieldResult =
                 structuredExtractionService.extractFields(textOutcome.getExtractedText(), textOutcome.getExtractionSource());
 
-        transactionTemplate.executeWithoutResult(status -> {
+        @SuppressWarnings("unchecked")
+        List<String> uncertainNotes = new ArrayList<String>(fieldResult.getUncertainOrConflictingFields());
+
+        Boolean fieldsSaved = transactionTemplate.execute(status -> {
             Invoice inv = invoiceRepository.findById(invoiceId).orElse(null);
-            if (inv == null) return;
+            if (inv == null) return false;
 
             inv.setRawExtractedText(textOutcome.getExtractedText());
 
             if (!fieldResult.isSuccess()) {
                 inv.setExtractionSource(textOutcome.getExtractionSource());
                 inv.setProcessingStatus("FAILED");
+                inv.setValidationOutcome("FAILED");
                 inv.setErrorMessage(fieldResult.getErrorMessage());
                 invoiceRepository.save(inv);
-                return;
+                return false;
             }
 
             inv.setExtractionSource(fieldResult.getExtractionSource());
@@ -336,7 +342,6 @@ public class InvoiceUploadService {
             inv.setDiscountAmount(fieldResult.getDiscountAmount());
             inv.setTotalAmount(fieldResult.getTotalAmount());
             inv.setProcessingStatus("FIELDS_EXTRACTED");
-            inv.setValidationOutcome("PENDING");
             inv.setReviewStatus("NOT_REVIEWED");
             inv.setPaymentStatus("EXTERNAL_NOT_CONNECTED");
             inv.setErrorMessage(null);
@@ -356,14 +361,19 @@ public class InvoiceUploadService {
                 lineItemRepository.save(entityItem);
             }
 
-            Map meta = new LinkedHashMap();
+            Map<String, Object> meta = new LinkedHashMap<>();
             meta.put("documentExtractionSource", textOutcome.getExtractionSource());
             meta.put("fieldExtractionSource", fieldResult.getExtractionSource());
             meta.put("statusNote", fieldResult.getStatusNote());
             meta.put("missingFields", fieldResult.getMissingFields());
-            meta.put("uncertainOrConflictingFields", fieldResult.getUncertainOrConflictingFields());
+            meta.put("uncertainOrConflictingFields", uncertainNotes);
             extractionNotesByInvoiceId.put(savedInv.getId(), meta);
+            return true;
         });
+
+        if (Boolean.TRUE.equals(fieldsSaved)) {
+            validationService.validateAndPersist(invoiceId, uncertainNotes);
+        }
 
         if (batchId != null) {
             refreshBatchCounters(batchId);
@@ -382,6 +392,7 @@ public class InvoiceUploadService {
         }
 
         inv.setProcessingStatus("QUEUED");
+        inv.setValidationOutcome("PENDING");
         inv.setErrorMessage(null);
         inv.setRawExtractedText(null);
         inv.setExtractionSource(null);
@@ -393,17 +404,30 @@ public class InvoiceUploadService {
         }
 
         workerPool.submit(() -> processQueuedInvoice(saved.getId()));
-        return mapInvoiceToResultDto(saved, true, false, "Invoice re-queued for text and field extraction.");
+        return mapInvoiceToResultDto(saved, true, false, "Invoice re-queued for extraction and validation.");
     }
 
-    public Map getInvoiceExtractionDetails(Long invoiceId) {
+    public InvoiceValidationService.ValidationSummary revalidateInvoice(Long invoiceId) {
+        Map<String, Object> cachedMeta = extractionNotesByInvoiceId.getOrDefault(invoiceId, Collections.emptyMap());
+        @SuppressWarnings("unchecked")
+        List<String> uncertainNotes = (List<String>) cachedMeta.getOrDefault("uncertainOrConflictingFields", Collections.emptyList());
+        InvoiceValidationService.ValidationSummary summary = validationService.validateAndPersist(invoiceId, uncertainNotes);
+
+        Invoice inv = invoiceRepository.findById(invoiceId).orElse(null);
+        if (inv != null && inv.getBatch() != null) {
+            refreshBatchCounters(inv.getBatch().getId());
+        }
+        return summary;
+    }
+
+    public Map<String, Object> getInvoiceExtractionDetails(Long invoiceId) {
         Invoice inv = invoiceRepository.findById(invoiceId)
                 .orElseThrow(() -> new IllegalArgumentException("Invoice not found: " + invoiceId));
 
-        List items = lineItemRepository.findByInvoiceIdOrderByLineNumberAsc(invoiceId);
-        List itemMaps = new ArrayList();
-        for (Object liObj : items) { InvoiceLineItem li = (InvoiceLineItem) liObj;
-            Map m = new LinkedHashMap();
+        List<InvoiceLineItem> items = lineItemRepository.findByInvoiceIdOrderByLineNumberAsc(invoiceId);
+        List itemMaps = new ArrayList<>();
+        for (InvoiceLineItem li : items) {
+            Map<String, Object> m = new LinkedHashMap<>();
             m.put("lineNumber", li.getLineNumber());
             m.put("description", li.getDescription());
             m.put("quantity", li.getQuantity());
@@ -412,9 +436,23 @@ public class InvoiceUploadService {
             itemMaps.add(m);
         }
 
-        Map cachedMeta = (Map) extractionNotesByInvoiceId.getOrDefault(invoiceId, Collections.emptyMap());
+        List<ValidationIssue> persistedIssues = validationIssueRepository.findByInvoiceIdOrderByIdAsc(invoiceId);
+        List issueMaps = new ArrayList<>();
+        for (ValidationIssue vi : persistedIssues) {
+            Map<String, Object> im = new LinkedHashMap<>();
+            im.put("id", vi.getId());
+            im.put("ruleCode", vi.getRuleCode());
+            im.put("severity", vi.getSeverity());
+            im.put("fieldName", vi.getFieldName());
+            im.put("whatWasFound", vi.getWhatWasFound());
+            im.put("whyItMatters", vi.getWhyItMatters());
+            im.put("humanReviewRequired", true);
+            issueMaps.add(im);
+        }
 
-        Map body = new LinkedHashMap();
+        Map<String, Object> cachedMeta = extractionNotesByInvoiceId.getOrDefault(invoiceId, Collections.emptyMap());
+
+        Map<String, Object> body = new LinkedHashMap<>();
         body.put("invoiceId", inv.getId());
         body.put("batchId", inv.getBatch() != null ? inv.getBatch().getId() : null);
         body.put("originalFilename", inv.getOriginalFilename());
@@ -424,10 +462,11 @@ public class InvoiceUploadService {
         body.put("geminiConfigured", structuredExtractionService.isGeminiConfigured());
         body.put("statusNote", cachedMeta.get("statusNote"));
         body.put("validationOutcome", inv.getValidationOutcome());
+        body.put("validationOutcomeLabel", InvoiceValidationService.toHumanOutcomeLabel(inv.getValidationOutcome()));
         body.put("reviewStatus", inv.getReviewStatus());
         body.put("paymentStatus", inv.getPaymentStatus());
 
-        Map fields = new LinkedHashMap();
+        Map<String, Object> fields = new LinkedHashMap<>();
         fields.put("vendorName", inv.getVendorName());
         fields.put("invoiceNumber", inv.getInvoiceNumber());
         fields.put("invoiceDate", inv.getInvoiceDate());
@@ -443,6 +482,7 @@ public class InvoiceUploadService {
         fields.put("totalAmount", inv.getTotalAmount());
         body.put("extractedFields", fields);
         body.put("lineItems", itemMaps);
+        body.put("validationIssues", issueMaps);
         body.put("missingFields", cachedMeta.getOrDefault("missingFields", Collections.emptyList()));
         body.put("uncertainOrConflictingFields", cachedMeta.getOrDefault("uncertainOrConflictingFields", Collections.emptyList()));
         body.put("rawExtractedText", inv.getRawExtractedText());
@@ -457,31 +497,37 @@ public class InvoiceUploadService {
         UploadBatch batch = batchRepository.findById(batchId)
                 .orElseThrow(() -> new IllegalArgumentException("Batch not found: " + batchId));
 
-        List invoices = invoiceRepository.findByBatchIdOrderByIdAsc(batchId);
+        List<Invoice> invoices = invoiceRepository.findByBatchIdOrderByIdAsc(batchId);
         int queued = 0;
         int processing = 0;
         int textExtracted = 0;
         int fieldsExtracted = 0;
+        int completed = 0;
+        int needsReview = 0;
+        int noIssues = 0;
         int failed = 0;
-        List fileDtos = new ArrayList();
+        List<FileUploadResultDto> fileDtos = new ArrayList<>();
 
-        for (Object obj : invoices) {
-            Invoice inv = (Invoice) obj;
+        for (Invoice inv : invoices) {
             String st = inv.getProcessingStatus();
             if ("QUEUED".equals(st)) queued++;
             else if ("PROCESSING".equals(st)) processing++;
             else if ("TEXT_EXTRACTED".equals(st)) textExtracted++;
-            else if ("FIELDS_EXTRACTED".equals(st) || "STORED_FOR_EXTRACTION".equals(st)) fieldsExtracted++;
+            else if ("FIELDS_EXTRACTED".equals(st)) fieldsExtracted++;
+            else if ("COMPLETED".equals(st) || "STORED_FOR_EXTRACTION".equals(st)) completed++;
             else if ("FAILED".equals(st)) failed++;
+
+            if ("NEEDS_HUMAN_REVIEW".equals(inv.getValidationOutcome())) needsReview++;
+            else if ("NO_ISSUES_DETECTED".equals(inv.getValidationOutcome())) noIssues++;
 
             String msg = inv.getErrorMessage() != null
                     ? inv.getErrorMessage()
-                    : ("FIELDS_EXTRACTED".equals(st) ? "Structured fields extracted via " + inv.getExtractionSource() : "Status: " + st);
+                    : InvoiceValidationService.toHumanOutcomeLabel(inv.getValidationOutcome());
             fileDtos.add(mapInvoiceToResultDto(inv, !"FAILED".equals(st), false, msg));
         }
 
         int total = invoices.size();
-        int remaining = queued + processing;
+        int remaining = queued + processing + textExtracted + fieldsExtracted;
 
         BatchStatusResponseDto dto = new BatchStatusResponseDto();
         dto.setBatchId(batch.getId());
@@ -491,8 +537,11 @@ public class InvoiceUploadService {
         dto.setUploadedCount(total - failed);
         dto.setQueuedCount(queued);
         dto.setProcessingCount(processing);
-        dto.setTextExtractedCount(textExtracted + fieldsExtracted);
-        dto.setFieldsExtractedCount(fieldsExtracted);
+        dto.setTextExtractedCount(textExtracted + fieldsExtracted + completed);
+        dto.setFieldsExtractedCount(fieldsExtracted + completed);
+        dto.setProcessedCount(completed);
+        dto.setNeedsReviewCount(needsReview);
+        dto.setNoIssuesCount(noIssues);
         dto.setFailedCount(failed);
         dto.setRemainingCount(remaining);
         dto.setCreatedAt(batch.getCreatedAt());
@@ -506,27 +555,28 @@ public class InvoiceUploadService {
             UploadBatch batch = batchRepository.findById(batchId).orElse(null);
             if (batch == null) return;
 
-            List invoices = invoiceRepository.findByBatchIdOrderByIdAsc(batchId);
+            List<Invoice> invoices = invoiceRepository.findByBatchIdOrderByIdAsc(batchId);
             int total = invoices.size();
-            int queued = 0;
-            int processing = 0;
-            int extracted = 0;
+            int inFlight = 0;
+            int completed = 0;
             int failed = 0;
 
-            for (Object obj : invoices) {
-                Invoice inv = (Invoice) obj;
+            for (Invoice inv : invoices) {
                 String st = inv.getProcessingStatus();
-                if ("QUEUED".equals(st)) queued++;
-                else if ("PROCESSING".equals(st)) processing++;
-                else if ("FIELDS_EXTRACTED".equals(st) || "TEXT_EXTRACTED".equals(st) || "STORED_FOR_EXTRACTION".equals(st)) extracted++;
-                else if ("FAILED".equals(st)) failed++;
+                if ("QUEUED".equals(st) || "PROCESSING".equals(st) || "TEXT_EXTRACTED".equals(st) || "FIELDS_EXTRACTED".equals(st)) {
+                    inFlight++;
+                } else if ("COMPLETED".equals(st) || "STORED_FOR_EXTRACTION".equals(st)) {
+                    completed++;
+                } else if ("FAILED".equals(st)) {
+                    failed++;
+                }
             }
 
             batch.setTotalFiles(total);
             batch.setUploadedFiles(total - failed);
-            batch.setProcessedFiles(extracted);
+            batch.setProcessedFiles(completed);
             batch.setFailedFiles(failed);
-            batch.setStatus((queued + processing) == 0 && total > 0 ? "FIELDS_EXTRACTED" : "IN_PROGRESS");
+            batch.setStatus(inFlight == 0 && total > 0 ? "COMPLETED" : "IN_PROGRESS");
             batchRepository.save(batch);
         });
     }
@@ -541,6 +591,8 @@ public class InvoiceUploadService {
         f.setExtractionSource(inv.getExtractionSource());
         f.setExtractedCharacterCount(inv.getRawExtractedText() != null ? inv.getRawExtractedText().length() : 0);
         f.setValidationOutcome(inv.getValidationOutcome());
+        f.setValidationOutcomeLabel(InvoiceValidationService.toHumanOutcomeLabel(inv.getValidationOutcome()));
+        f.setValidationIssueCount(inv.getId() != null ? validationIssueRepository.findByInvoiceIdOrderByIdAsc(inv.getId()).size() : 0);
         f.setReviewStatus(inv.getReviewStatus());
         f.setPaymentStatus(inv.getPaymentStatus());
         f.setAccepted(accepted);

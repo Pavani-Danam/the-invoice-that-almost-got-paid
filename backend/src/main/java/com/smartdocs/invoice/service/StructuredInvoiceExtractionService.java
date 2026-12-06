@@ -415,7 +415,7 @@ public class StructuredInvoiceExtractionService {
         r.setTaxRate(extractLabeledAmount(clean, "(?im)(?:Tax\\s*Rate|GST|VAT|Tax)\\s*\\(?([0-9]+(?:\\.[0-9]{1,3})?)\\s*%\\)?"));
         r.setDiscountAmount(extractLabeledAmount(clean, "(?im)(?:Discount)\\s*[:\\-]?\\s*-?\\s*(?:USD|INR|EUR|\\$|₹|€)?\\s*([0-9,]+(?:\\.[0-9]{1,2})?)"));
 
-        List totals = matchAllAmounts(clean, "(?im)(?:Grand\\s*Total|Total\\s*Due|Amount\\s*Due|Balance\\s*Due|Total)\\s*[:\\-]?\\s*(?:USD|INR|EUR|\\$|₹|€)?\\s*([0-9,]+(?:\\.[0-9]{1,2})?)");
+        List totals = matchAllAmounts(clean, "(?im)^(?:Grand\\s*Total|Total\\s*Due|Amount\\s*Due|Balance\\s*Due|Total)\\s*[:\\-]\\s*(?:USD|INR|EUR|\\$|₹|€)?\\s*(-?[0-9,]+(?:\\.[0-9]{1,2})?)");
         if (!totals.isEmpty()) {
             BigDecimal chosenTotal = (BigDecimal) totals.get(totals.size() - 1);
             r.setTotalAmount(chosenTotal);
