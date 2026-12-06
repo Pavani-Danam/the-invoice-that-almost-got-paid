@@ -27,6 +27,11 @@ public class InvoiceController {
         this.validationService = validationService;
     }
 
+    @GetMapping
+    public ResponseEntity listInvoices(@RequestParam(value = "batchId", required = false) Long batchId) {
+        return ResponseEntity.ok(uploadService.getAllInvoices(batchId));
+    }
+
     @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<BatchStatusResponseDto> uploadSingleInvoice(@RequestParam("file") MultipartFile file) {
         UploadBatch batch = uploadService.createBatch("Single-Upload");

@@ -1,646 +1,1104 @@
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
-  Clock,
+  FileSpreadsheet,
   FileText,
+  FolderUp,
+  Loader2,
+  RefreshCw,
   RotateCcw,
   Search,
   ShieldAlert,
-  UploadCloud,
-  XCircle,
-} from 'lucide-react';
+  X,
+} from "lucide-react";
 
-const ALLOWED_EXTENSIONS = ['.pdf', '.png', '.jpg', '.jpeg'];
-const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || "http://localhost:8080").replace(/\/+$/, "");
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_BATCH_FILES = 300;
+const UPLOAD_CHUNK_SIZE = 25;
+const ALLOWED_EXTENSIONS = new Set(["pdf", "png", "jpg", "jpeg"]);
 
-const INITIAL_SAMPLE_INVOICES = [
+const SAMPLE_DEMO_INVOICES = [
   {
-    id: 'INV-1001',
-    fileName: 'northstar_office_supply_8841.pdf',
-    vendorName: 'Northstar Office Supply Co.',
-    invoiceNumber: 'NS-2026-8841',
-    invoiceDate: '2026-11-28',
-    dueDate: '2026-12-28',
-    currency: 'USD',
+    invoiceId: "demo-101",
+    batchId: "DEMO",
+    batchName: "Sample Preview Only",
+    originalFilename: "sample_northstar_8841.pdf",
+    processingStatus: "COMPLETED",
+    extractionSource: "RULE_FALLBACK",
+    validationOutcome: "NO_ISSUES_DETECTED",
+    validationOutcomeLabel: "No issues detected — ready for human review",
+    reviewStatus: "NOT_REVIEWED",
+    paymentStatus: "EXTERNAL_NOT_CONNECTED",
+    vendorName: "Northstar Office Supply Co.",
+    invoiceNumber: "NS-2026-8841",
+    invoiceDate: "2026-11-28",
+    currency: "USD",
     totalAmount: 1480.0,
-    processingStatus: 'COMPLETED',
-    validationOutcome: 'NO_ISSUES_DETECTED',
-    reviewStatus: 'Not Reviewed',
-    paymentStatus: 'External — Not Connected',
-    issues: [],
+    validationIssueCount: 0,
+    isSamplePreview: true,
   },
   {
-    id: 'INV-1002',
-    fileName: 'deccan_cloud_solutions_gst_119.pdf',
-    vendorName: 'Deccan Cloud Solutions Pvt. Ltd.',
-    invoiceNumber: 'DCS/26-27/119',
-    invoiceDate: '2026-12-02',
-    dueDate: '2026-12-20',
-    currency: 'INR',
-    totalAmount: 124500.0,
-    processingStatus: 'COMPLETED',
-    validationOutcome: 'NO_ISSUES_DETECTED',
-    reviewStatus: 'Not Reviewed',
-    paymentStatus: 'External — Not Connected',
-    issues: [],
-  },
-  {
-    id: 'INV-1003',
-    fileName: 'apex_logistics_freight_442.pdf',
-    vendorName: 'Apex Freight & Logistics',
-    invoiceNumber: 'AF-442',
-    invoiceDate: '2026-12-01',
-    dueDate: '2026-12-15',
-    currency: 'USD',
+    invoiceId: "demo-102",
+    batchId: "DEMO",
+    batchName: "Sample Preview Only",
+    originalFilename: "sample_apex_freight_442.pdf",
+    processingStatus: "COMPLETED",
+    extractionSource: "RULE_FALLBACK",
+    validationOutcome: "NEEDS_HUMAN_REVIEW",
+    validationOutcomeLabel: "Needs human review",
+    reviewStatus: "NOT_REVIEWED",
+    paymentStatus: "EXTERNAL_NOT_CONNECTED",
+    vendorName: "Apex Freight & Logistics",
+    invoiceNumber: "AF-442",
+    invoiceDate: "2026-12-01",
+    currency: "USD",
     totalAmount: 3250.0,
-    processingStatus: 'COMPLETED',
-    validationOutcome: 'NEEDS_HUMAN_REVIEW',
-    reviewStatus: 'Not Reviewed',
-    paymentStatus: 'External — Not Connected',
-    issues: [
-      {
-        title: 'Line-item math mismatch',
-        detail: 'Line 2 shows 12 units x $150.00 = $1,950.00 (expected $1,800.00 — $150.00 overcharge).',
-      },
-    ],
-  },
-  {
-    id: 'INV-1004',
-    fileName: 'scan_blurry_receipt_09.jpg',
-    vendorName: 'Vanguard Infotech India',
-    invoiceNumber: 'MISSING',
-    invoiceDate: '2026-11-30',
-    dueDate: '2026-12-30',
-    currency: 'INR',
-    totalAmount: 48200.0,
-    processingStatus: 'COMPLETED',
-    validationOutcome: 'NEEDS_HUMAN_REVIEW',
-    reviewStatus: 'Not Reviewed',
-    paymentStatus: 'External — Not Connected',
-    issues: [
-      {
-        title: 'Required field missing',
-        detail: 'Invoice number could not be read clearly from scanned image.',
-      },
-    ],
-  },
-  {
-    id: 'INV-1005',
-    fileName: 'corrupt_scan_archive.pdf',
-    vendorName: 'Unknown Vendor',
-    invoiceNumber: '—',
-    invoiceDate: '—',
-    dueDate: '—',
-    currency: 'USD',
-    totalAmount: 0,
-    processingStatus: 'FAILED',
-    validationOutcome: 'FAILED',
-    reviewStatus: 'Blocked',
-    paymentStatus: 'External — Not Connected',
-    issues: [
-      {
-        title: 'Document unreadable',
-        detail: 'PDF header corrupted or zero readable text pages extracted.',
-      },
-    ],
+    validationIssueCount: 1,
+    isSamplePreview: true,
   },
 ];
 
-function formatMoney(amount, currency = 'USD') {
-  if (amount === null || amount === undefined || Number.isNaN(amount)) return '—';
-  const code = (currency || 'USD').toUpperCase();
-  const locale = code === 'INR' ? 'en-IN' : 'en-US';
-  try {
-    return new Intl.NumberFormat(locale, {
-      style: 'currency',
-      currency: code,
-    }).format(amount);
-  } catch {
-    return `${code} ${Number(amount).toFixed(2)}`;
+function getExtension(filename = "") {
+  const idx = filename.lastIndexOf(".");
+  if (idx < 0 || idx === filename.length - 1) return "";
+  return filename.slice(idx + 1).toLowerCase();
+}
+
+function formatMoney(amount, currency) {
+  if (amount === null || amount === undefined || Number.isNaN(Number(amount))) {
+    return "—";
   }
+  const num = Number(amount);
+  const formatted = num.toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  if (currency === "INR") return `₹${formatted}`;
+  if (currency === "USD") return `$${formatted}`;
+  return currency ? `${currency} ${formatted}` : formatted;
+}
+
+function formatOutcomeBadge(outcome, processingStatus) {
+  if (processingStatus === "FAILED" || outcome === "FAILED") {
+    return {
+      label: "Processing failed",
+      bg: "var(--status-failed-bg)",
+      fg: "var(--status-failed-fg)",
+    };
+  }
+  if (outcome === "NO_ISSUES_DETECTED") {
+    return {
+      label: "No issues detected — ready for human review",
+      bg: "var(--status-clear-bg)",
+      fg: "var(--status-clear-fg)",
+    };
+  }
+  if (outcome === "NEEDS_HUMAN_REVIEW") {
+    return {
+      label: "Needs human review",
+      bg: "var(--status-review-bg)",
+      fg: "var(--status-review-fg)",
+    };
+  }
+  if (["QUEUED", "PROCESSING", "TEXT_EXTRACTED", "FIELDS_EXTRACTED"].includes(processingStatus)) {
+    return {
+      label: `Processing (${processingStatus})`,
+      bg: "var(--status-queue-bg)",
+      fg: "var(--status-queue-fg)",
+    };
+  }
+  return {
+    label: "Pending validation",
+    bg: "var(--status-queue-bg)",
+    fg: "var(--status-queue-fg)",
+  };
+}
+
+function formatReviewStatus(status) {
+  if (!status || status === "NOT_REVIEWED") return "Not Reviewed";
+  if (status === "CLEARED_FOR_HANDOFF") return "Cleared for Handoff";
+  if (status === "HELD_FOR_REVIEW") return "Held for Review";
+  return status.replace(/_/g, " ");
 }
 
 export default function App() {
   const fileInputRef = useRef(null);
-  const [invoices, setInvoices] = useState(INITIAL_SAMPLE_INVOICES);
+  const activePollTimerRef = useRef(null);
+
+  const [invoices, setInvoices] = useState([]);
+  const [loadingInvoices, setLoadingInvoices] = useState(true);
+  const [backendError, setBackendError] = useState("");
+  const [showSamplePreview, setShowSamplePreview] = useState(false);
+
+  const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState("ALL");
+  const [currencyFilter, setCurrencyFilter] = useState("ALL");
+  const [vendorFilter, setVendorFilter] = useState("ALL");
+  const [dateFilter, setDateFilter] = useState("");
+
   const [isDragging, setIsDragging] = useState(false);
-  const [uploadWarnings, setUploadWarnings] = useState([]);
-  const [batchStats, setBatchStats] = useState({
-    selected: 0,
-    uploaded: 0,
-    processed: 0,
-    failed: 0,
-    remaining: 0,
-  });
+  const [isUploading, setIsUploading] = useState(false);
+  const [uploadNotice, setUploadNotice] = useState("");
+  const [uploadError, setUploadError] = useState("");
+  const [activeBatch, setActiveBatch] = useState(null);
+  const [retryingIds, setRetryingIds] = useState({});
 
-  // Search & Filter states
-  const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState('ALL');
-  const [vendorFilter, setVendorFilter] = useState('ALL');
-  const [currencyFilter, setCurrencyFilter] = useState('ALL');
-  const [dateFrom, setDateFrom] = useState('');
-  const [minAmount, setMinAmount] = useState('');
   const [selectedInvoice, setSelectedInvoice] = useState(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState("");
 
-  const summary = useMemo(() => {
-    return {
-      total: invoices.length,
-      processing: invoices.filter(
-        (i) => i.processingStatus === 'QUEUED' || i.processingStatus === 'PROCESSING'
-      ).length,
-      needsReview: invoices.filter((i) => i.validationOutcome === 'NEEDS_HUMAN_REVIEW').length,
-      noIssues: invoices.filter((i) => i.validationOutcome === 'NO_ISSUES_DETECTED').length,
-      failed: invoices.filter((i) => i.processingStatus === 'FAILED').length,
+  const fetchInvoices = useCallback(async ({ silent = false } = {}) => {
+    if (!silent) {
+      setLoadingInvoices(true);
+    }
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10000);
+      const res = await fetch(`${API_BASE}/api/invoices`, { signal: controller.signal });
+      clearTimeout(timer);
+
+      if (!res.ok) {
+        throw new Error(`Backend responded with HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      if (!Array.isArray(data)) {
+        throw new Error("Unexpected invoice list format returned by backend.");
+      }
+      setInvoices(data);
+      setBackendError("");
+    } catch (err) {
+      const msg =
+        err?.name === "AbortError"
+          ? `Timed out connecting to backend at ${API_BASE}.`
+          : `Unable to load invoices from ${API_BASE}: ${err?.message || "Network error"}`;
+      setBackendError(msg);
+    } finally {
+      if (!silent) {
+        setLoadingInvoices(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchInvoices();
+    return () => {
+      if (activePollTimerRef.current) {
+        clearInterval(activePollTimerRef.current);
+      }
     };
-  }, [invoices]);
+  }, [fetchInvoices]);
 
-  const uniqueVendors = useMemo(() => {
-    const names = new Set(invoices.map((i) => i.vendorName).filter(Boolean));
-    return ['ALL', ...Array.from(names)];
-  }, [invoices]);
+  const pollBatchUntilDone = useCallback(
+    (batchId) => {
+      if (activePollTimerRef.current) {
+        clearInterval(activePollTimerRef.current);
+      }
+      let attempts = 0;
+      activePollTimerRef.current = setInterval(async () => {
+        attempts += 1;
+        try {
+          const res = await fetch(`${API_BASE}/api/batches/${batchId}`);
+          if (res.ok) {
+            const batchData = await res.json();
+            setActiveBatch(batchData);
+            await fetchInvoices({ silent: true });
+            if ((batchData.remainingCount ?? 0) === 0 || attempts >= 180) {
+              clearInterval(activePollTimerRef.current);
+              activePollTimerRef.current = null;
+            }
+          }
+        } catch {
+          if (attempts >= 180) {
+            clearInterval(activePollTimerRef.current);
+            activePollTimerRef.current = null;
+          }
+        }
+      }, 1500);
+    },
+    [fetchInvoices]
+  );
+
+  const handleSelectedFiles = useCallback(
+    async (incomingFileList) => {
+      if (isUploading) return;
+      const rawFiles = Array.from(incomingFileList || []);
+      if (rawFiles.length === 0) return;
+
+      setUploadError("");
+      setUploadNotice("");
+
+      if (rawFiles.length > MAX_BATCH_FILES) {
+        setUploadError(
+          `Selected ${rawFiles.length} files. Maximum supported per batch is ${MAX_BATCH_FILES} files.`
+        );
+        return;
+      }
+
+      const validFiles = [];
+      const clientRejections = [];
+
+      for (const f of rawFiles) {
+        const ext = getExtension(f.name);
+        if (!ALLOWED_EXTENSIONS.has(ext)) {
+          clientRejections.push(`${f.name}: unsupported extension (.${ext || "none"})`);
+          continue;
+        }
+        if (f.size <= 0) {
+          clientRejections.push(`${f.name}: file is empty (0 bytes)`);
+          continue;
+        }
+        if (f.size > MAX_FILE_BYTES) {
+          clientRejections.push(`${f.name}: exceeds 10 MB limit`);
+          continue;
+        }
+        validFiles.push(f);
+      }
+
+      if (clientRejections.length > 0 && validFiles.length === 0) {
+        setUploadError(`No valid files to upload (${clientRejections.slice(0, 3).join("; ")}).`);
+        return;
+      }
+
+      setIsUploading(true);
+      try {
+        const batchName = `Desk-Batch-${new Date().toISOString().slice(0, 19)}`;
+        const createRes = await fetch(`${API_BASE}/api/batches`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ batchName }),
+        });
+        if (!createRes.ok) {
+          throw new Error(`Failed to create upload batch (HTTP ${createRes.status})`);
+        }
+        const createdBatch = await createRes.json();
+        const batchId = createdBatch.batchId;
+
+        let latestBatchStatus = null;
+        let uploadedChunks = 0;
+
+        for (let i = 0; i < validFiles.length; i += UPLOAD_CHUNK_SIZE) {
+          const chunk = validFiles.slice(i, i + UPLOAD_CHUNK_SIZE);
+          uploadedChunks += 1;
+          setUploadNotice(
+            `Uploading chunk ${uploadedChunks} (${Math.min(i + chunk.length, validFiles.length)} of ${validFiles.length} files) to Batch #${batchId}...`
+          );
+          const formData = new FormData();
+          for (const fileItem of chunk) {
+            formData.append("files", fileItem);
+          }
+
+          const uploadRes = await fetch(`${API_BASE}/api/batches/${batchId}/files`, {
+            method: "POST",
+            body: formData,
+          });
+          if (!uploadRes.ok) {
+            throw new Error(`Upload failed on chunk ${uploadedChunks} (HTTP ${uploadRes.status})`);
+          }
+          latestBatchStatus = await uploadRes.json();
+          setActiveBatch(latestBatchStatus);
+          await fetchInvoices({ silent: true });
+        }
+
+        if (clientRejections.length > 0) {
+          setUploadError(
+            `Skipped ${clientRejections.length} invalid file(s) before upload: ${clientRejections.slice(0, 3).join("; ")}`
+          );
+        }
+        setUploadNotice(
+          `Batch #${batchId} submitted (${validFiles.length} file(s)). Processing & validation running in worker queue.`
+        );
+        if (latestBatchStatus && (latestBatchStatus.remainingCount ?? 0) > 0) {
+          pollBatchUntilDone(batchId);
+        }
+      } catch (err) {
+        setUploadError(err?.message || "Upload failed due to a network or server error.");
+      } finally {
+        setIsUploading(false);
+        if (fileInputRef.current) {
+          fileInputRef.current.value = "";
+        }
+      }
+    },
+    [isUploading, fetchInvoices, pollBatchUntilDone]
+  );
+
+  const handleRetryInvoice = useCallback(
+    async (invoiceId) => {
+      if (!invoiceId || retryingIds[invoiceId]) return;
+      setRetryingIds((prev) => ({ ...prev, [invoiceId]: true }));
+      try {
+        const res = await fetch(`${API_BASE}/api/invoices/${invoiceId}/retry`, {
+          method: "POST",
+        });
+        if (!res.ok) {
+          throw new Error(`Retry failed (HTTP ${res.status})`);
+        }
+        await fetchInvoices({ silent: true });
+        setTimeout(() => fetchInvoices({ silent: true }), 1500);
+      } catch (err) {
+        setUploadError(err?.message || `Could not retry invoice #${invoiceId}`);
+      } finally {
+        setRetryingIds((prev) => {
+          const next = { ...prev };
+          delete next[invoiceId];
+          return next;
+        });
+      }
+    },
+    [retryingIds, fetchInvoices]
+  );
+
+  const handleInspectInvoice = useCallback(async (row) => {
+    if (row.isSamplePreview) {
+      setSelectedInvoice({
+        ...row,
+        validationIssues:
+          row.validationOutcome === "NEEDS_HUMAN_REVIEW"
+            ? [
+                {
+                  ruleCode: "SAMPLE_PREVIEW_RULE",
+                  severity: "WARNING",
+                  fieldName: "total_amount",
+                  whatWasFound: "Sample preview item demonstrating Needs human review state.",
+                  whyItMatters: "Sample preview data is non-live reference only; upload real files to audit.",
+                },
+              ]
+            : [],
+      });
+      setDetailError("");
+      return;
+    }
+
+    setDetailLoading(true);
+    setDetailError("");
+    try {
+      const res = await fetch(`${API_BASE}/api/invoices/${row.invoiceId}/extracted`);
+      if (!res.ok) {
+        throw new Error(`Could not load invoice details (HTTP ${res.status})`);
+      }
+      const data = await res.json();
+      setSelectedInvoice(data);
+    } catch (err) {
+      setDetailError(err?.message || "Failed to load invoice verification details.");
+    } finally {
+      setDetailLoading(false);
+    }
+  }, []);
+
+  const displayedSource = showSamplePreview ? SAMPLE_DEMO_INVOICES : invoices;
+
+  const summaryCounts = useMemo(() => {
+    let total = displayedSource.length;
+    let queuedOrProcessing = 0;
+    let needsReview = 0;
+    let noIssues = 0;
+    let failed = 0;
+
+    for (const inv of displayedSource) {
+      const st = inv.processingStatus;
+      const out = inv.validationOutcome;
+      if (st === "FAILED" || out === "FAILED") {
+        failed += 1;
+      } else if (["QUEUED", "PROCESSING", "TEXT_EXTRACTED", "FIELDS_EXTRACTED"].includes(st) || out === "PENDING") {
+        queuedOrProcessing += 1;
+      } else if (out === "NEEDS_HUMAN_REVIEW") {
+        needsReview += 1;
+      } else if (out === "NO_ISSUES_DETECTED") {
+        noIssues += 1;
+      }
+    }
+
+    return { total, queuedOrProcessing, needsReview, noIssues, failed };
+  }, [displayedSource]);
+
+  const vendorOptions = useMemo(() => {
+    const names = new Set();
+    for (const inv of displayedSource) {
+      if (inv.vendorName && inv.vendorName.trim()) {
+        names.add(inv.vendorName.trim());
+      }
+    }
+    return Array.from(names).sort((a, b) => a.localeCompare(b));
+  }, [displayedSource]);
 
   const filteredInvoices = useMemo(() => {
-    return invoices.filter((inv) => {
-      if (statusFilter === 'PROCESSING') {
-        if (inv.processingStatus !== 'QUEUED' && inv.processingStatus !== 'PROCESSING') return false;
-      } else if (statusFilter === 'NEEDS_REVIEW') {
-        if (inv.validationOutcome !== 'NEEDS_HUMAN_REVIEW') return false;
-      } else if (statusFilter === 'NO_ISSUES') {
-        if (inv.validationOutcome !== 'NO_ISSUES_DETECTED') return false;
-      } else if (statusFilter === 'FAILED') {
-        if (inv.processingStatus !== 'FAILED') return false;
+    const q = searchQuery.trim().toLowerCase();
+    return displayedSource.filter((inv) => {
+      if (statusFilter !== "ALL") {
+        const st = inv.processingStatus;
+        const out = inv.validationOutcome;
+        if (statusFilter === "QUEUED_PROCESSING") {
+          const isActive =
+            (["QUEUED", "PROCESSING", "TEXT_EXTRACTED", "FIELDS_EXTRACTED"].includes(st) || out === "PENDING") &&
+            st !== "FAILED";
+          if (!isActive) return false;
+        } else if (statusFilter === "FAILED") {
+          if (st !== "FAILED" && out !== "FAILED") return false;
+        } else if (out !== statusFilter) {
+          return false;
+        }
       }
 
-      if (vendorFilter !== 'ALL' && inv.vendorName !== vendorFilter) return false;
-      if (currencyFilter !== 'ALL' && inv.currency !== currencyFilter) return false;
-      if (dateFrom && inv.invoiceDate !== '—' && inv.invoiceDate < dateFrom) return false;
-      if (minAmount !== '' && inv.totalAmount < Number(minAmount)) return false;
-
-      if (searchQuery.trim() !== '') {
-        const q = searchQuery.toLowerCase();
-        const haystack = `${inv.vendorName} ${inv.invoiceNumber} ${inv.fileName} ${inv.currency}`.toLowerCase();
-        if (!haystack.includes(q)) return false;
+      if (currencyFilter !== "ALL" && (inv.currency || "") !== currencyFilter) {
+        return false;
       }
+
+      if (vendorFilter !== "ALL" && (inv.vendorName || "").trim() !== vendorFilter) {
+        return false;
+      }
+
+      if (dateFilter && String(inv.invoiceDate || "") !== dateFilter) {
+        return false;
+      }
+
+      if (q) {
+        const hay = [
+          inv.vendorName,
+          inv.invoiceNumber,
+          inv.poNumber,
+          inv.originalFilename,
+          String(inv.invoiceId ?? ""),
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+
       return true;
     });
-  }, [invoices, statusFilter, vendorFilter, currencyFilter, dateFrom, minAmount, searchQuery]);
+  }, [displayedSource, searchQuery, statusFilter, currencyFilter, vendorFilter, dateFilter]);
 
-  function handleFilesSelected(fileList) {
-    const rawFiles = Array.from(fileList || []);
-    if (rawFiles.length === 0) return;
-
-    const warnings = [];
-    const seenNamesInBatch = new Set();
-    const validFiles = [];
-
-    if (rawFiles.length > MAX_BATCH_FILES) {
-      warnings.push(
-        `You selected ${rawFiles.length} files. Only the first ${MAX_BATCH_FILES} files per batch are accepted.`
-      );
-    }
-
-    for (const file of rawFiles.slice(0, MAX_BATCH_FILES)) {
-      const lowerName = file.name.toLowerCase();
-      const hasValidExt = ALLOWED_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
-
-      if (!hasValidExt) {
-        warnings.push(`Skipped "${file.name}": unsupported file type (allowed: PDF, PNG, JPG, JPEG).`);
-        continue;
-      }
-      if (file.size === 0 || file.size > MAX_FILE_SIZE_BYTES) {
-        warnings.push(`Skipped "${file.name}": file must be between 1 byte and 10 MB.`);
-        continue;
-      }
-      if (seenNamesInBatch.has(lowerName)) {
-        warnings.push(`Skipped duplicate file in same selection: "${file.name}".`);
-        continue;
-      }
-      seenNamesInBatch.add(lowerName);
-      validFiles.push(file);
-    }
-
-    setUploadWarnings(warnings);
-    if (validFiles.length === 0) return;
-
-    const newRows = validFiles.map((file, idx) => ({
-      id: `BATCH-${Date.now()}-${idx}`,
-      fileName: file.name,
-      vendorName: 'Pending Backend Extraction...',
-      invoiceNumber: 'QUEUED',
-      invoiceDate: new Date().toISOString().slice(0, 10),
-      dueDate: '—',
-      currency: 'AUTO',
-      totalAmount: null,
-      processingStatus: 'QUEUED',
-      validationOutcome: 'PENDING',
-      reviewStatus: 'Not Reviewed',
-      paymentStatus: 'External — Not Connected',
-      issues: [],
-    }));
-
-    setInvoices((prev) => [...newRows, ...prev]);
-    setBatchStats({
-      selected: rawFiles.length,
-      uploaded: validFiles.length,
-      processed: 0,
-      failed: 0,
-      remaining: validFiles.length,
-    });
-  }
-
-  function handleRetryFailed(invoiceId) {
-    setInvoices((prev) =>
-      prev.map((inv) =>
-        inv.id === invoiceId
-          ? {
-              ...inv,
-              processingStatus: 'QUEUED',
-              validationOutcome: 'PENDING',
-              issues: [],
-            }
-          : inv
-      )
-    );
-  }
-
-  function renderStatusBadge(inv) {
-    if (inv.processingStatus === 'FAILED') {
-      return (
-        <span className="badge badge-failed">
-          <XCircle size={13} /> Processing failed
-        </span>
-      );
-    }
-    if (inv.processingStatus === 'QUEUED' || inv.processingStatus === 'PROCESSING') {
-      return (
-        <span className="badge badge-queue">
-          <Clock size={13} /> {inv.processingStatus === 'QUEUED' ? 'Queued' : 'Processing'}
-        </span>
-      );
-    }
-    if (inv.validationOutcome === 'NO_ISSUES_DETECTED') {
-      return (
-        <span className="badge badge-clear">
-          <CheckCircle2 size={13} /> No issues detected — ready for human review
-        </span>
-      );
-    }
-    return (
-      <span className="badge badge-review">
-        <AlertTriangle size={13} /> Needs human review
-      </span>
-    );
-  }
+  const resetFilters = () => {
+    setSearchQuery("");
+    setStatusFilter("ALL");
+    setCurrencyFilter("ALL");
+    setVendorFilter("ALL");
+    setDateFilter("");
+  };
 
   return (
-    <div className="app-shell">
-      <header className="top-bar">
-        <div className="top-bar-inner">
+    <div style={{ minHeight: "100vh", backgroundColor: "var(--bg-canvas)", color: "var(--text-primary)" }}>
+      <header
+        style={{
+          backgroundColor: "var(--bg-surface)",
+          borderBottom: "1px solid var(--border-hairline)",
+          padding: "20px 24px",
+        }}
+      >
+        <div
+          style={{
+            maxWidth: "1360px",
+            margin: "0 auto",
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "12px",
+          }}
+        >
           <div>
-            <h1 className="brand-title">The Invoice That Almost Got Paid</h1>
-            <p className="brand-subtitle">
-              SmartDocs Pre-Payment Verification Desk — Multi-currency (INR ₹ / USD $) extraction & arithmetic audit before human approval
+            <h1 style={{ margin: 0, fontSize: "24px", fontWeight: 600, letterSpacing: "-0.02em" }}>
+              The Invoice That Almost Got Paid
+            </h1>
+            <p style={{ margin: "4px 0 0", fontSize: "13px", color: "var(--text-secondary)" }}>
+              SmartDocs Pre-Payment Verification Desk — Multi-currency (INR ₹ / USD $) extraction &amp; arithmetic audit before human review
             </p>
           </div>
-          <div className="safety-pill" role="note">
-            <ShieldAlert size={15} />
-            Verification Only — No Payments Executed
+
+          <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+            <span
+              style={{
+                backgroundColor: "var(--bg-subtle)",
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "999px",
+                padding: "6px 12px",
+                fontSize: "12px",
+                fontWeight: 500,
+              }}
+            >
+              Verification Only — No Payments Executed
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setShowSamplePreview((prev) => !prev);
+                setSelectedInvoice(null);
+              }}
+              style={{
+                backgroundColor: showSamplePreview ? "var(--accent-primary)" : "var(--bg-surface)",
+                color: showSamplePreview ? "#FFFFFF" : "var(--text-primary)",
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "6px",
+                padding: "6px 12px",
+                fontSize: "12px",
+                fontWeight: 500,
+                cursor: "pointer",
+              }}
+            >
+              {showSamplePreview ? "Back to Live Backend Data" : "Sample Preview"}
+            </button>
+            <button
+              type="button"
+              onClick={() => fetchInvoices()}
+              disabled={loadingInvoices}
+              style={{
+                backgroundColor: "var(--bg-surface)",
+                color: "var(--text-primary)",
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "6px",
+                padding: "6px 12px",
+                fontSize: "12px",
+                fontWeight: 500,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "6px",
+                cursor: "pointer",
+              }}
+            >
+              <RefreshCw size={14} />
+              Refresh Ledger
+            </button>
           </div>
         </div>
       </header>
 
-      <main className="main-container">
-        {/* KPI Summary Cards */}
-        <section className="kpi-grid" aria-label="Invoice status summary">
-          <button
-            type="button"
-            className={`kpi-card ${statusFilter === 'ALL' ? 'active' : ''}`}
-            onClick={() => setStatusFilter('ALL')}
+      <main style={{ maxWidth: "1360px", margin: "0 auto", padding: "24px", display: "grid", gap: "20px" }}>
+        {showSamplePreview && (
+          <div
+            style={{
+              backgroundColor: "var(--status-review-bg)",
+              color: "var(--status-review-fg)",
+              border: "1px solid #F59E0B",
+              borderRadius: "8px",
+              padding: "10px 14px",
+              fontSize: "13px",
+              fontWeight: 500,
+            }}
           >
-            <div className="kpi-label">Total Invoices</div>
-            <div className="kpi-value mono">{summary.total}</div>
-          </button>
+            Sample Preview Mode — Displaying static sample items only. Switch back to Live Backend Data to view real database records.
+          </div>
+        )}
 
-          <button
-            type="button"
-            className={`kpi-card ${statusFilter === 'PROCESSING' ? 'active' : ''}`}
-            onClick={() => setStatusFilter('PROCESSING')}
+        {backendError && !showSamplePreview && (
+          <div
+            style={{
+              backgroundColor: "var(--status-failed-bg)",
+              color: "var(--status-failed-fg)",
+              border: "1px solid #FCA5A5",
+              borderRadius: "8px",
+              padding: "12px 16px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "12px",
+            }}
           >
-            <div className="kpi-label">Queued / Processing</div>
-            <div className="kpi-value mono">{summary.processing}</div>
-          </button>
-
-          <button
-            type="button"
-            className={`kpi-card ${statusFilter === 'NEEDS_REVIEW' ? 'active' : ''}`}
-            onClick={() => setStatusFilter('NEEDS_REVIEW')}
-          >
-            <div className="kpi-label">Needs Human Review</div>
-            <div className="kpi-value mono">{summary.needsReview}</div>
-          </button>
-
-          <button
-            type="button"
-            className={`kpi-card ${statusFilter === 'NO_ISSUES' ? 'active' : ''}`}
-            onClick={() => setStatusFilter('NO_ISSUES')}
-          >
-            <div className="kpi-label">No Issues Detected</div>
-            <div className="kpi-value mono">{summary.noIssues}</div>
-          </button>
-
-          <button
-            type="button"
-            className={`kpi-card ${statusFilter === 'FAILED' ? 'active' : ''}`}
-            onClick={() => setStatusFilter('FAILED')}
-          >
-            <div className="kpi-label">Failed</div>
-            <div className="kpi-value mono">{summary.failed}</div>
-          </button>
-        </section>
-
-        {/* Bulk Upload Dropzone & Batch Progress */}
-        <section className="panel" aria-label="Bulk invoice upload">
-          <div className="panel-header">
-            <h2 className="panel-title">Bulk Invoice Upload (Unlimited Files)</h2>
+            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+              <AlertTriangle size={18} />
+              <span>{backendError}</span>
+            </div>
             <button
               type="button"
-              className="btn btn-primary"
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => fetchInvoices()}
+              style={{
+                backgroundColor: "#FFFFFF",
+                color: "var(--status-failed-fg)",
+                border: "1px solid #FCA5A5",
+                borderRadius: "6px",
+                padding: "6px 12px",
+                fontSize: "12px",
+                fontWeight: 600,
+                cursor: "pointer",
+              }}
             >
-              <UploadCloud size={16} /> Select Invoice Files
+              Retry Connection
             </button>
           </div>
+        )}
 
+        {/* 5 KPI Summary Cards */}
+        <section
+          aria-label="Invoice Summary"
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+            gap: "12px",
+          }}
+        >
+          {[
+            { key: "ALL", label: "Total Invoices", value: summaryCounts.total },
+            { key: "QUEUED_PROCESSING", label: "Queued / Processing", value: summaryCounts.queuedOrProcessing },
+            { key: "NEEDS_HUMAN_REVIEW", label: "Needs Human Review", value: summaryCounts.needsReview },
+            { key: "NO_ISSUES_DETECTED", label: "No Issues Detected", value: summaryCounts.noIssues },
+            { key: "FAILED", label: "Failed", value: summaryCounts.failed },
+          ].map((card) => {
+            const active = statusFilter === card.key;
+            return (
+              <button
+                key={card.key}
+                type="button"
+                onClick={() => setStatusFilter(card.key)}
+                style={{
+                  textAlign: "left",
+                  backgroundColor: "var(--bg-surface)",
+                  border: active ? "2px solid var(--accent-primary)" : "1px solid var(--border-hairline)",
+                  borderRadius: "8px",
+                  padding: "14px 16px",
+                  cursor: "pointer",
+                }}
+              >
+                <div style={{ fontSize: "12px", color: "var(--text-secondary)", fontWeight: 500 }}>{card.label}</div>
+                <div className="mono-num" style={{ fontSize: "24px", fontWeight: 600, marginTop: "4px" }}>
+                  {card.value}
+                </div>
+              </button>
+            );
+          })}
+        </section>
+
+        {/* Bulk Upload Dropzone */}
+        <section
+          aria-label="Bulk Invoice Upload"
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDragging(true);
+          }}
+          onDragLeave={() => setIsDragging(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDragging(false);
+            handleSelectedFiles(e.dataTransfer?.files);
+          }}
+          style={{
+            backgroundColor: isDragging ? "#E8EEF5" : "var(--bg-surface)",
+            border: isDragging ? "2px dashed var(--accent-primary)" : "1px dashed #B8B2A6",
+            borderRadius: "8px",
+            padding: "24px",
+            textAlign: "center",
+          }}
+        >
           <input
             ref={fileInputRef}
             type="file"
             multiple
-            accept=".pdf,.png,.jpg,.jpeg"
-            style={{ display: 'none' }}
-            onChange={(e) => {
-              handleFilesSelected(e.target.files);
-              e.target.value = '';
-            }}
+            accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
+            style={{ display: "none" }}
+            onChange={(e) => handleSelectedFiles(e.target.files)}
           />
 
-          <div
-            role="button"
-            tabIndex={0}
-            aria-label="Drag and drop invoice files here or press Enter to browse"
-            className={`dropzone ${isDragging ? 'dragging' : ''}`}
-            onClick={() => fileInputRef.current?.click()}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                fileInputRef.current?.click();
-              }
-            }}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setIsDragging(true);
-            }}
-            onDragLeave={() => setIsDragging(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setIsDragging(false);
-              handleFilesSelected(e.dataTransfer.files);
-            }}
-          >
-            <UploadCloud size={28} color="#1e3a5f" />
-            <p className="dropzone-title">
-              Drag & drop unlimited invoices here, or click to select files in one action
-            </p>
-            <p className="dropzone-hint">
-              Supported: PDF, PNG, JPG, JPEG (max 10 MB per file). Automatically detects INR (₹), USD ($), and other currencies.
-            </p>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: "8px", fontWeight: 600, fontSize: "16px" }}>
+            <FolderUp size={20} color="#1E3A5F" />
+            <span>Bulk Invoice Upload (Select 1 to 300 Files in One Action)</span>
           </div>
 
-          {uploadWarnings.length > 0 && (
-            <div className="alert-banner" role="alert">
-              {uploadWarnings.map((w, idx) => (
-                <div key={idx}>{w}</div>
-              ))}
+          <p style={{ margin: "6px auto 14px", maxWidth: "680px", fontSize: "13px", color: "var(--text-secondary)" }}>
+            Drag &amp; drop PDF, PNG, JPG, or JPEG files (max 10 MB each) or pick up to 300 files at once. Large batches upload in steady chunks of {UPLOAD_CHUNK_SIZE} files so the desk stays responsive.
+          </p>
+
+          <button
+            type="button"
+            disabled={isUploading}
+            onClick={() => fileInputRef.current?.click()}
+            style={{
+              backgroundColor: "var(--accent-primary)",
+              color: "#FFFFFF",
+              border: "none",
+              borderRadius: "6px",
+              padding: "10px 18px",
+              fontSize: "13px",
+              fontWeight: 600,
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "8px",
+              cursor: isUploading ? "not-allowed" : "pointer",
+            }}
+          >
+            {isUploading ? <Loader2 size={15} /> : <FileSpreadsheet size={15} />}
+            <span>{isUploading ? "Uploading Batch..." : "Select Invoice Files"}</span>
+          </button>
+
+          {uploadNotice && (
+            <div style={{ marginTop: "12px", fontSize: "13px", color: "var(--status-queue-fg)", fontWeight: 500 }}>
+              {uploadNotice}
+            </div>
+          )}
+          {uploadError && (
+            <div style={{ marginTop: "10px", fontSize: "13px", color: "var(--status-failed-fg)", fontWeight: 500 }}>
+              {uploadError}
             </div>
           )}
 
-          {batchStats.selected > 0 && (
-            <div style={{ marginTop: '16px' }}>
-              <div className="progress-bar-track" aria-label="Batch upload progress">
-                <div
-                  className="progress-seg-processing"
-                  style={{
-                    width: `${Math.round((batchStats.uploaded / Math.max(batchStats.selected, 1)) * 100)}%`,
-                  }}
-                />
-              </div>
-              <div className="counter-pills">
-                <span className="counter-pill">
-                  Selected: <strong className="mono">{batchStats.selected}</strong>
+          {activeBatch && (
+            <div
+              style={{
+                marginTop: "16px",
+                backgroundColor: "var(--bg-subtle)",
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "6px",
+                padding: "12px 14px",
+                textAlign: "left",
+                fontSize: "12px",
+              }}
+            >
+              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: "8px", fontWeight: 600 }}>
+                <span>
+                  Batch #{activeBatch.batchId} ({activeBatch.batchName}) — State: {activeBatch.status}
                 </span>
-                <span className="counter-pill">
-                  Uploaded: <strong className="mono">{batchStats.uploaded}</strong>
-                </span>
-                <span className="counter-pill">
-                  Processed: <strong className="mono">{batchStats.processed}</strong>
-                </span>
-                <span className="counter-pill">
-                  Failed: <strong className="mono">{batchStats.failed}</strong>
-                </span>
-                <span className="counter-pill">
-                  Remaining: <strong className="mono">{batchStats.remaining}</strong>
+                <span className="mono-num">
+                  Selected: {activeBatch.selectedCount ?? 0} | Processed: {activeBatch.processedCount ?? 0} | Needs Review:{" "}
+                  {activeBatch.needsReviewCount ?? 0} | No Issues: {activeBatch.noIssuesCount ?? 0} | Failed:{" "}
+                  {activeBatch.failedCount ?? 0} | Remaining: {activeBatch.remainingCount ?? 0}
                 </span>
               </div>
             </div>
           )}
         </section>
 
-        {/* Searchable & Filterable Invoice Ledger */}
-        <section className="panel" aria-label="Invoice verification ledger">
-          <div className="panel-header">
-            <h2 className="panel-title">Invoice Verification Ledger</h2>
-            <span className="brand-subtitle">
-              Showing {filteredInvoices.length} of {invoices.length} invoices
-            </span>
-          </div>
-
-          <div className="filter-bar">
-            <div style={{ position: 'relative' }}>
-              <Search
-                size={15}
-                style={{ position: 'absolute', left: '10px', top: '11px', color: '#52525b' }}
-              />
-              <input
-                type="text"
-                className="input"
-                style={{ paddingLeft: '32px' }}
-                placeholder="Search vendor, invoice #, or filename..."
-                aria-label="Search invoices"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-              />
+        {/* Ledger Table & Filters */}
+        <section
+          aria-label="Invoice Verification Ledger"
+          style={{
+            backgroundColor: "var(--bg-surface)",
+            border: "1px solid var(--border-hairline)",
+            borderRadius: "8px",
+            padding: "18px",
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "12px",
+              marginBottom: "14px",
+            }}
+          >
+            <div>
+              <h2 style={{ margin: 0, fontSize: "16px", fontWeight: 600 }}>Invoice Verification Ledger</h2>
+              <div className="mono-num" style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                Showing {filteredInvoices.length} of {displayedSource.length} invoices
+              </div>
             </div>
 
-            <select
-              className="select"
-              aria-label="Filter by status"
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-            >
-              <option value="ALL">All Statuses</option>
-              <option value="PROCESSING">Queued / Processing</option>
-              <option value="NEEDS_REVIEW">Needs Human Review</option>
-              <option value="NO_ISSUES">No Issues Detected</option>
-              <option value="FAILED">Failed</option>
-            </select>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" }}>
+              <div style={{ position: "relative" }}>
+                <Search
+                  size={14}
+                  style={{ position: "absolute", left: "10px", top: "50%", transform: "translateY(-50%)", color: "#71717A" }}
+                />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search vendor, invoice #, filename..."
+                  style={{
+                    padding: "7px 10px 7px 30px",
+                    borderRadius: "6px",
+                    border: "1px solid var(--border-hairline)",
+                    fontSize: "13px",
+                    minWidth: "220px",
+                  }}
+                />
+              </div>
 
-            <select
-              className="select"
-              aria-label="Filter by currency"
-              value={currencyFilter}
-              onChange={(e) => setCurrencyFilter(e.target.value)}
-            >
-              <option value="ALL">All Currencies (INR / USD)</option>
-              <option value="INR">INR (₹ Indian Rupee)</option>
-              <option value="USD">USD ($ US Dollar)</option>
-            </select>
+              <select
+                aria-label="Filter by outcome"
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                style={{ padding: "7px 10px", borderRadius: "6px", border: "1px solid var(--border-hairline)", fontSize: "13px" }}
+              >
+                <option value="ALL">All Outcomes</option>
+                <option value="QUEUED_PROCESSING">Queued / Processing</option>
+                <option value="NO_ISSUES_DETECTED">No Issues Detected</option>
+                <option value="NEEDS_HUMAN_REVIEW">Needs Human Review</option>
+                <option value="FAILED">Processing Failed</option>
+              </select>
 
-            <select
-              className="select"
-              aria-label="Filter by vendor"
-              value={vendorFilter}
-              onChange={(e) => setVendorFilter(e.target.value)}
-            >
-              {uniqueVendors.map((v) => (
-                <option key={v} value={v}>
-                  {v === 'ALL' ? 'All Vendors' : v}
-                </option>
-              ))}
-            </select>
+              <select
+                aria-label="Filter by currency"
+                value={currencyFilter}
+                onChange={(e) => setCurrencyFilter(e.target.value)}
+                style={{ padding: "7px 10px", borderRadius: "6px", border: "1px solid var(--border-hairline)", fontSize: "13px" }}
+              >
+                <option value="ALL">All Currencies</option>
+                <option value="INR">INR (₹)</option>
+                <option value="USD">USD ($)</option>
+              </select>
 
-            <input
-              type="date"
-              className="input"
-              aria-label="Filter from invoice date"
-              value={dateFrom}
-              onChange={(e) => setDateFrom(e.target.value)}
-            />
+              <select
+                aria-label="Filter by vendor"
+                value={vendorFilter}
+                onChange={(e) => setVendorFilter(e.target.value)}
+                style={{ padding: "7px 10px", borderRadius: "6px", border: "1px solid var(--border-hairline)", fontSize: "13px" }}
+              >
+                <option value="ALL">All Vendors</option>
+                {vendorOptions.map((v) => (
+                  <option key={v} value={v}>
+                    {v}
+                  </option>
+                ))}
+              </select>
 
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() => {
-                setSearchQuery('');
-                setStatusFilter('ALL');
-                setCurrencyFilter('ALL');
-                setVendorFilter('ALL');
-                setDateFrom('');
-                setMinAmount('');
-              }}
-            >
-              Reset
-            </button>
+              <input
+                type="date"
+                aria-label="Filter by invoice date"
+                value={dateFilter}
+                onChange={(e) => setDateFilter(e.target.value)}
+                style={{ padding: "6px 10px", borderRadius: "6px", border: "1px solid var(--border-hairline)", fontSize: "13px" }}
+              />
+
+              <button
+                type="button"
+                onClick={resetFilters}
+                style={{
+                  padding: "7px 10px",
+                  borderRadius: "6px",
+                  border: "1px solid var(--border-hairline)",
+                  backgroundColor: "var(--bg-subtle)",
+                  fontSize: "12px",
+                  fontWeight: 500,
+                  cursor: "pointer",
+                }}
+              >
+                Reset
+              </button>
+            </div>
           </div>
 
-          {filteredInvoices.length === 0 ? (
-            <div style={{ textAlign: 'center', padding: '32px 16px', color: 'var(--text-secondary)' }}>
-              <FileText size={28} style={{ marginBottom: '8px' }} />
-              <div>No invoices match your current filters.</div>
+          {loadingInvoices && !showSamplePreview ? (
+            <div style={{ padding: "28px", textAlign: "center", color: "var(--text-secondary)" }}>
+              Loading invoices from backend...
+            </div>
+          ) : filteredInvoices.length === 0 ? (
+            <div style={{ padding: "32px", textAlign: "center", color: "var(--text-secondary)" }}>
+              <FileText size={24} style={{ margin: "0 auto 8px", opacity: 0.7 }} />
+              <div style={{ fontWeight: 500 }}>No matching invoices found.</div>
+              <div style={{ fontSize: "12px", marginTop: "4px" }}>
+                Upload an invoice above or reset active search/status filters.
+              </div>
             </div>
           ) : (
-            <div className="table-wrap">
-              <table className="ledger-table">
+            <div style={{ overflowX: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "13px" }}>
                 <thead>
-                  <tr>
-                    <th>Verification Outcome</th>
-                    <th>Vendor</th>
-                    <th>Invoice #</th>
-                    <th>Invoice Date</th>
-                    <th>Currency</th>
-                    <th className="text-right">Total Due</th>
-                    <th>Review Status</th>
-                    <th>Payment Status</th>
-                    <th>Actions</th>
+                  <tr style={{ backgroundColor: "var(--bg-subtle)", textAlign: "left", borderBottom: "1px solid var(--border-hairline)" }}>
+                    <th style={{ padding: "10px 12px" }}>Verification Outcome</th>
+                    <th style={{ padding: "10px 12px" }}>Vendor / File</th>
+                    <th style={{ padding: "10px 12px" }}>Invoice #</th>
+                    <th style={{ padding: "10px 12px" }}>Invoice Date</th>
+                    <th style={{ padding: "10px 12px" }}>Currency</th>
+                    <th style={{ padding: "10px 12px", textAlign: "right" }}>Total Due</th>
+                    <th style={{ padding: "10px 12px" }}>Review Status</th>
+                    <th style={{ padding: "10px 12px" }}>Payment Status</th>
+                    <th style={{ padding: "10px 12px", textAlign: "right" }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredInvoices.map((inv) => (
-                    <tr key={inv.id}>
-                      <td>{renderStatusBadge(inv)}</td>
-                      <td>
-                        <div style={{ fontWeight: 500 }}>{inv.vendorName}</div>
-                        <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                          {inv.fileName}
-                        </div>
-                      </td>
-                      <td className="mono">{inv.invoiceNumber}</td>
-                      <td className="mono">{inv.invoiceDate}</td>
-                      <td className="mono">{inv.currency}</td>
-                      <td className="mono text-right">
-                        {formatMoney(inv.totalAmount, inv.currency)}
-                      </td>
-                      <td>
-                        <span className="badge badge-neutral">{inv.reviewStatus}</span>
-                      </td>
-                      <td>
-                        <span className="badge badge-neutral">{inv.paymentStatus}</span>
-                      </td>
-                      <td>
-                        <div style={{ display: 'flex', gap: '6px' }}>
+                  {filteredInvoices.map((inv) => {
+                    const badge = formatOutcomeBadge(inv.validationOutcome, inv.processingStatus);
+                    const isFailed = inv.processingStatus === "FAILED" || inv.validationOutcome === "FAILED";
+                    return (
+                      <tr
+                        key={inv.invoiceId}
+                        style={{ borderBottom: "1px solid var(--border-hairline)" }}
+                      >
+                        <td style={{ padding: "10px 12px" }}>
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: "5px",
+                              backgroundColor: badge.bg,
+                              color: badge.fg,
+                              borderRadius: "999px",
+                              padding: "3px 9px",
+                              fontSize: "12px",
+                              fontWeight: 500,
+                            }}
+                          >
+                            {inv.validationOutcome === "NO_ISSUES_DETECTED" ? (
+                              <CheckCircle2 size={13} />
+                            ) : isFailed ? (
+                              <ShieldAlert size={13} />
+                            ) : (
+                              <AlertTriangle size={13} />
+                            )}
+                            <span>{badge.label}</span>
+                          </span>
+                        </td>
+                        <td style={{ padding: "10px 12px" }}>
+                          <div style={{ fontWeight: 600 }}>{inv.vendorName || "Unextracted / Unknown Vendor"}</div>
+                          <div className="mono-num" style={{ fontSize: "11px", color: "var(--text-secondary)" }}>
+                            #{inv.invoiceId} · {inv.originalFilename}
+                          </div>
+                        </td>
+                        <td className="mono-num" style={{ padding: "10px 12px" }}>
+                          {inv.invoiceNumber || "—"}
+                        </td>
+                        <td className="mono-num" style={{ padding: "10px 12px" }}>
+                          {inv.invoiceDate || "—"}
+                        </td>
+                        <td className="mono-num" style={{ padding: "10px 12px" }}>
+                          {inv.currency || "—"}
+                        </td>
+                        <td className="mono-num" style={{ padding: "10px 12px", textAlign: "right", fontWeight: 600 }}>
+                          {formatMoney(inv.totalAmount, inv.currency)}
+                        </td>
+                        <td style={{ padding: "10px 12px" }}>{formatReviewStatus(inv.reviewStatus)}</td>
+                        <td style={{ padding: "10px 12px", color: "var(--text-secondary)" }}>
+                          External — Not Connected
+                        </td>
+                        <td style={{ padding: "10px 12px", textAlign: "right", whiteSpace: "nowrap" }}>
                           <button
                             type="button"
-                            className="btn btn-secondary"
-                            style={{ padding: '4px 10px', fontSize: '0.75rem' }}
-                            onClick={() => setSelectedInvoice(inv)}
+                            onClick={() => handleInspectInvoice(inv)}
+                            style={{
+                              backgroundColor: "var(--bg-surface)",
+                              border: "1px solid var(--border-hairline)",
+                              borderRadius: "6px",
+                              padding: "5px 10px",
+                              fontSize: "12px",
+                              fontWeight: 500,
+                              cursor: "pointer",
+                              marginRight: isFailed && !inv.isSamplePreview ? "6px" : "0",
+                            }}
                           >
                             Inspect
                           </button>
-                          {inv.processingStatus === 'FAILED' && (
+                          {isFailed && !inv.isSamplePreview && (
                             <button
                               type="button"
-                              className="btn btn-secondary"
-                              style={{ padding: '4px 10px', fontSize: '0.75rem' }}
-                              onClick={() => handleRetryFailed(inv.id)}
+                              disabled={Boolean(retryingIds[inv.invoiceId])}
+                              onClick={() => handleRetryInvoice(inv.invoiceId)}
+                              style={{
+                                backgroundColor: "var(--accent-primary)",
+                                color: "#FFFFFF",
+                                border: "none",
+                                borderRadius: "6px",
+                                padding: "5px 10px",
+                                fontSize: "12px",
+                                fontWeight: 500,
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: "4px",
+                                cursor: "pointer",
+                              }}
                             >
-                              <RotateCcw size={12} /> Retry
+                              <RotateCcw size={12} />
+                              <span>{retryingIds[inv.invoiceId] ? "Retrying..." : "Retry"}</span>
                             </button>
                           )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
           )}
         </section>
 
-        {/* Quick Invoice Inspection Drawer/Panel */}
-        {selectedInvoice && (
-          <section className="panel" aria-label="Selected invoice inspection">
-            <div className="panel-header">
-              <h2 className="panel-title">
-                Inspecting: {selectedInvoice.vendorName} ({selectedInvoice.invoiceNumber})
-              </h2>
+        {/* Inspection Drawer / Panel */}
+        {(selectedInvoice || detailLoading || detailError) && (
+          <section
+            aria-label="Invoice Verification Detail"
+            style={{
+              backgroundColor: "var(--bg-surface)",
+              border: "1px solid var(--border-hairline)",
+              borderRadius: "8px",
+              padding: "18px",
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
+              <h3 style={{ margin: 0, fontSize: "16px", fontWeight: 600 }}>
+                {selectedInvoice
+                  ? `Invoice #${selectedInvoice.invoiceId} — ${selectedInvoice.originalFilename || "Details"}`
+                  : "Invoice Verification Details"}
+              </h3>
               <button
                 type="button"
-                className="btn btn-secondary"
-                onClick={() => setSelectedInvoice(null)}
+                aria-label="Close details"
+                onClick={() => {
+                  setSelectedInvoice(null);
+                  setDetailError("");
+                }}
+                style={{
+                  backgroundColor: "transparent",
+                  border: "1px solid var(--border-hairline)",
+                  borderRadius: "6px",
+                  padding: "4px 8px",
+                  cursor: "pointer",
+                }}
               >
-                Close
+                <X size={15} />
               </button>
             </div>
-            {selectedInvoice.issues.length === 0 ? (
-              <p style={{ margin: 0, color: '#166534', fontWeight: 500 }}>
-                No arithmetic or rule issues detected. Ready for human review decision once connected to backend.
-              </p>
-            ) : (
-              selectedInvoice.issues.map((issue, idx) => (
-                <div key={idx} className="alert-banner">
-                  <strong>{issue.title}:</strong> {issue.detail}
+
+            {detailLoading && <div style={{ color: "var(--text-secondary)" }}>Loading extracted fields &amp; findings...</div>}
+            {detailError && <div style={{ color: "var(--status-failed-fg)" }}>{detailError}</div>}
+
+            {selectedInvoice && !detailLoading && (
+              <div style={{ display: "grid", gap: "12px" }}>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "12px", fontSize: "12px", color: "var(--text-secondary)" }}>
+                  <span>Processing: <strong>{selectedInvoice.processingStatus}</strong></span>
+                  <span>Extraction Source: <strong>{selectedInvoice.extractionSource || "N/A"}</strong></span>
+                  <span>Outcome: <strong>{selectedInvoice.validationOutcomeLabel || selectedInvoice.validationOutcome}</strong></span>
+                  <span>Review Status: <strong>{formatReviewStatus(selectedInvoice.reviewStatus)}</strong></span>
+                  <span>Payment Status: <strong>External — Not Connected</strong></span>
                 </div>
-              ))
+
+                {selectedInvoice.errorMessage && (
+                  <div
+                    style={{
+                      backgroundColor: "var(--status-failed-bg)",
+                      color: "var(--status-failed-fg)",
+                      padding: "10px 12px",
+                      borderRadius: "6px",
+                      fontSize: "13px",
+                    }}
+                  >
+                    {selectedInvoice.errorMessage}
+                  </div>
+                )}
+
+                <div>
+                  <div style={{ fontWeight: 600, marginBottom: "6px" }}>
+                    Validation Findings ({(selectedInvoice.validationIssues || []).length})
+                  </div>
+                  {(selectedInvoice.validationIssues || []).length === 0 ? (
+                    <div style={{ fontSize: "13px", color: "var(--status-clear-fg)" }}>
+                      No deterministic rule issues recorded (requires human review before payment handoff).
+                    </div>
+                  ) : (
+                    <div style={{ display: "grid", gap: "8px" }}>
+                      {selectedInvoice.validationIssues.map((issue, idx) => (
+                        <div
+                          key={issue.id ?? idx}
+                          style={{
+                            backgroundColor: "var(--bg-subtle)",
+                            border: "1px solid var(--border-hairline)",
+                            borderRadius: "6px",
+                            padding: "10px 12px",
+                            fontSize: "13px",
+                          }}
+                        >
+                          <div style={{ fontWeight: 600 }}>
+                            [{issue.severity || "WARNING"}] {issue.ruleCode} {issue.fieldName ? `(${issue.fieldName})` : ""}
+                          </div>
+                          <div style={{ marginTop: "4px" }}>What was found: {issue.whatWasFound}</div>
+                          <div style={{ marginTop: "2px", color: "var(--text-secondary)" }}>
+                            Why it matters: {issue.whyItMatters}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
             )}
           </section>
         )}

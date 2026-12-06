@@ -493,6 +493,45 @@ public class InvoiceUploadService {
         return body;
     }
 
+
+    public List getAllInvoices(Long batchId) {
+        List source = (batchId != null)
+                ? invoiceRepository.findByBatchIdOrderByIdAsc(batchId)
+                : invoiceRepository.findAllByOrderByIdDesc();
+        List result = new ArrayList();
+        for (Object obj : source) {
+            Invoice inv = (Invoice) obj;
+            Map row = new LinkedHashMap();
+            row.put("invoiceId", inv.getId());
+            row.put("batchId", inv.getBatch() != null ? inv.getBatch().getId() : null);
+            row.put("batchName", inv.getBatch() != null ? inv.getBatch().getBatchName() : null);
+            row.put("originalFilename", inv.getOriginalFilename());
+            row.put("fileSizeBytes", inv.getFileSizeBytes());
+            row.put("processingStatus", inv.getProcessingStatus());
+            row.put("extractionSource", inv.getExtractionSource());
+            row.put("validationOutcome", inv.getValidationOutcome());
+            row.put("validationOutcomeLabel", InvoiceValidationService.toHumanOutcomeLabel(inv.getValidationOutcome()));
+            row.put("reviewStatus", inv.getReviewStatus());
+            row.put("paymentStatus", inv.getPaymentStatus());
+            row.put("vendorName", inv.getVendorName());
+            row.put("invoiceNumber", inv.getInvoiceNumber());
+            row.put("invoiceDate", inv.getInvoiceDate());
+            row.put("dueDate", inv.getDueDate());
+            row.put("currency", inv.getCurrency());
+            row.put("poNumber", inv.getPoNumber());
+            row.put("subtotal", inv.getSubtotal());
+            row.put("taxAmount", inv.getTaxAmount());
+            row.put("discountAmount", inv.getDiscountAmount());
+            row.put("totalAmount", inv.getTotalAmount());
+            row.put("errorMessage", inv.getErrorMessage());
+            row.put("validationIssueCount", inv.getId() != null ? validationIssueRepository.findByInvoiceIdOrderByIdAsc(inv.getId()).size() : 0);
+            row.put("createdAt", inv.getCreatedAt());
+            row.put("updatedAt", inv.getUpdatedAt());
+            result.add(row);
+        }
+        return result;
+    }
+
     public BatchStatusResponseDto getBatchStatus(Long batchId) {
         UploadBatch batch = batchRepository.findById(batchId)
                 .orElseThrow(() -> new IllegalArgumentException("Batch not found: " + batchId));

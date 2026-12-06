@@ -111,3 +111,14 @@
 
 ### Live HTTP, MySQL, and Website Verification
 - Uploaded mixed Batch `Step8-Live-Validation-Check` (`golconda_valid_701.png` + `sfn_overcharge_882.png`), verified `GET /api/invoices/{id}/validation` responses and MySQL `invoices` + `validation_issues` rows, and confirmed the live website at `http://localhost:5173/`.
+
+## Step 9 — Connect React Frontend to Live Spring Boot Backend (2026-12-06)
+### Implementation & Integration Summary
+- Added `GET /api/invoices` (with optional `batchId` query filter) in `InvoiceController` backed by `InvoiceUploadService.getAllInvoices(...)` and `InvoiceRepository.findAllByOrderByIdDesc()`.
+- Configured `VITE_API_BASE_URL` via `frontend/.env.example` (defaulting to `http://localhost:8080` for local development with no hardcoded production URLs or secrets).
+- Connected `frontend/src/App.jsx` to live endpoints (`GET /api/invoices`, `POST /api/batches`, `POST /api/batches/{batchId}/files`, `GET /api/batches/{batchId}`, `GET /api/invoices/{id}/extracted`, `POST /api/invoices/{id}/retry`) with chunked 25-file uploads for multi-file and 200–300 file selections, polling status updates, search/outcome/currency/vendor/date filtering, and a separate `Sample Preview` toggle.
+- Preserved separation between processing status, review status, and `External — Not Connected` payment status without auto-approval or payment execution.
+
+### Build & Live Verification
+- Frontend production build (`npm run build` in `frontend/`) succeeded cleanly.
+- Verified live `/api/invoices` connectivity, 200-file chunked batch upload and worker processing, and UI rendering at `http://localhost:5173/`.
