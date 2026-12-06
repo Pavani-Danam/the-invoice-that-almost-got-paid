@@ -13,6 +13,7 @@ public class BatchStatusResponseDto {
     private int queuedCount;
     private int processingCount;
     private int textExtractedCount;
+    private int fieldsExtractedCount;
     private int failedCount;
     private int remainingCount;
     private Instant createdAt;
@@ -42,6 +43,9 @@ public class BatchStatusResponseDto {
 
     public int getTextExtractedCount() { return textExtractedCount; }
     public void setTextExtractedCount(int textExtractedCount) { this.textExtractedCount = textExtractedCount; }
+
+    public int getFieldsExtractedCount() { return fieldsExtractedCount; }
+    public void setFieldsExtractedCount(int fieldsExtractedCount) { this.fieldsExtractedCount = fieldsExtractedCount; }
 
     public int getFailedCount() { return failedCount; }
     public void setFailedCount(int failedCount) { this.failedCount = failedCount; }

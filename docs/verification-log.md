@@ -53,3 +53,27 @@
 - Confirmed `GET /api/invoices/32/text` returned `processingStatus: "TEXT_EXTRACTED"`, `extractionSource: "TESSERACT_OCR"`, and extracted `INVOICE: LIVE-OCR-2026`, `VENDOR: HYDERABAD TECH SUPPLIES`, `TOTAL DUE: INR 25400.00`.
 - Confirmed MySQL `invoices` table stored `TEXT_EXTRACTED` + `TESSERACT_OCR` for ID `32` and `FAILED` (`PDF file is corrupted or malformed and could not be parsed.`) for ID `33`.
 - Verified live website running at `http://localhost:5173/`.
+
+## Step 7 — Structured Invoice Field Extraction with Gemini API & Rule Fallback (2026-12-06)
+### Implementation Summary
+- Added Gemini API configuration properties (`app.gemini.api-key`, `app.gemini.model`, `app.gemini.base-url`, `app.gemini.timeout-seconds`) to `backend/src/main/resources/application.properties` (keeping secrets out of Git and frontend code).
+- Created `InvoiceLineItem` entity and `InvoiceLineItemRepository` aligned with `database/schema.sql`, and exposed structured header getters/setters on `Invoice`.
+- Created `StructuredInvoiceExtractionService` supporting real Gemini `generateContent` JSON extraction (with retry/backoff on transient `429`/`5xx`) and automatic fallback to deterministic `RULE_FALLBACK` parsing when `GEMINI_API_KEY` is unconfigured, rate-limited, timed out, or returns malformed JSON.
+- Recorded `missingFields` and `uncertainOrConflictingFields` without inventing values or approving invoices (`validationOutcome = PENDING`, `reviewStatus = NOT_REVIEWED`).
+- Added `GET /api/invoices/{id}/extracted` endpoint for inspecting extracted header fields, line items, extraction source, missing fields, and conflicts.
+
+### Automated Integration Tests (`mvn test` — `InvoiceUploadIntegrationTest`)
+- Executed 7 integration tests against MySQL `smartdocs_invoices`:
+  1. Normal invoice with all main fields (`vendor_name`, `invoice_number`, `invoice_date`, `due_date`, `currency`, `po_number`, `bill_to`, `ship_to`, `subtotal`, `tax_amount`, `tax_rate`, `discount_amount`, `total_amount`) — PASSED (`RULE_FALLBACK` when API key unset)
+  2. Invoice with missing fields preserving `null`s and reporting `missingFields` — PASSED (`RULE_FALLBACK`)
+  3. Invoice with multiple line items persisted in `invoice_line_items` in order — PASSED (`RULE_FALLBACK`)
+  4. Multi-page invoice extracting header and line items across pages — PASSED (`RULE_FALLBACK`)
+  5. Invoice with conflicting invoice numbers and currencies flagged in `uncertainOrConflictingFields` — PASSED (`RULE_FALLBACK`)
+  6. Mixed batch isolating failed extraction (`broken_invoice.pdf`) while continuing valid invoice — PASSED (`RULE_FALLBACK`)
+  7. Gemini HTTP `200` structured JSON response (`GEMINI_API`), HTTP `429` rate-limit fallback (`RULE_FALLBACK`), and malformed JSON fallback (`RULE_FALLBACK`) tested against local mock Gemini HTTP endpoint — PASSED
+- Note on API vs Mock/Fallback usage: Real external Google Gemini cloud endpoint was not called because `GEMINI_API_KEY` is currently unset; Test 7 verified the real `HttpClient` Gemini JSON parser against a local mock HTTP server (`GEMINI_API`), and Tests 1–6 verified the deterministic `RULE_FALLBACK` parser.
+- Result: `Tests run: 7, Failures: 0, Errors: 0, Skipped: 0` (`BUILD SUCCESS`).
+
+### Live HTTP, MySQL, and Website Verification
+- Uploaded scanned PNG `charminar_409.png` in Batch `Step7-Live-Structured-Check` and verified `GET /api/invoices/{id}/extracted` and MySQL `invoices` + `invoice_line_items` rows.
+- Verified live website running at `http://localhost:5173/`.

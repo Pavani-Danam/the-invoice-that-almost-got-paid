@@ -37,6 +37,12 @@ public class InvoiceController {
         return ResponseEntity.ok(details);
     }
 
+    @GetMapping("/{id}/extracted")
+    public ResponseEntity getExtractedStructuredInvoice(@PathVariable Long id) {
+        Map details = uploadService.getInvoiceExtractionDetails(id);
+        return ResponseEntity.ok(details);
+    }
+
     @PostMapping("/{id}/retry")
     public ResponseEntity retryInvoice(@PathVariable Long id) {
         FileUploadResultDto result = uploadService.retryInvoice(id);
