@@ -46,3 +46,7 @@ desktop.ini
 .settings/
 .classpath
 .project
+
+# Local Spring Boot secrets
+backend/src/main/resources/application-local.properties
+

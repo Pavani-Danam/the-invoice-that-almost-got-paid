@@ -1,0 +1,5 @@
+﻿# Copy this file to application-local.properties and fill in your local MySQL password.
+# Never commit application-local.properties to GitHub.
+spring.datasource.url=jdbc:mysql://localhost:3306/smartdocs_invoices?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+spring.datasource.username=root
+spring.datasource.password=Pavani@3001
