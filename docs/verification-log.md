@@ -29,3 +29,27 @@
 - Created Batch `8` (`Live-Verification-Batch`), uploaded `sample_invoice_101.pdf` + `invalid_note.txt`.
 - Verified `GET /api/batches/8` transitioned `sample_invoice_101.pdf` to `STORED_FOR_EXTRACTION` (`validationOutcome: PENDING`) while recording `invalid_note.txt` as `FAILED` (`Unsupported file type`).
 - Confirmed MySQL `upload_batches` (`total_files=2, uploaded_files=1, processed_files=1, failed_files=1, status=STAGED_FOR_EXTRACTION`) and `invoices` (`batch-8/eb3f87af-73a2-4af6-b506-157b4767d2d2.pdf`).
+
+## Step 6 — Digital PDF Text Extraction & Scanned Document Tesseract OCR (2026-12-06)
+### Implementation Summary
+- Added Apache PDFBox `3.0.3` (`org.apache.pdfbox:pdfbox`) to `backend/pom.xml`.
+- Created `DocumentTextExtractionService` to extract page-ordered text (`=== [Page X of N | Source: PDF_TEXT|TESSERACT_OCR] ===`) from digital PDFs via PDFBox and automatically fall back to Tesseract 5 OCR (`C:\Program Files\Tesseract-OCR\tesseract.exe`) for scanned PDF pages and `.png`/`.jpg`/`.jpeg` images with bounded per-page timeout (`30s`) and temp-file cleanup.
+- Connected extraction to `InvoiceUploadService` background worker (`QUEUED` -> `PROCESSING` -> `TEXT_EXTRACTED` or `FAILED`), preserving original files in `backend/uploads/` and keeping `validationOutcome = PENDING` until Steps 7–8.
+- Added `GET /api/invoices/{id}/text` to inspect per-file extraction status, source, character count, and stored `raw_extracted_text`.
+
+### Automated Integration Tests (`mvn test` — `InvoiceUploadIntegrationTest`)
+- Executed 7 integration tests against MySQL `smartdocs_invoices`:
+  1. Digital PDF with readable text (`PDF_TEXT`, page header preserved) — PASSED
+  2. Scanned invoice PNG image requiring Tesseract OCR (`TESSERACT_OCR`) — PASSED
+  3. Multi-page PDF preserving `[Page 1 of 2]` and `[Page 2 of 2]` order — PASSED
+  4. Empty (0-byte) and corrupted PDF files failing cleanly without crashing batch — PASSED
+  5. Unsupported file type (`.txt`) rejected cleanly — PASSED
+  6. Mixed batch containing both readable PDF and corrupted PDF isolating failure — PASSED
+  7. Retrying a failed stored invoice (`POST /api/invoices/{id}/retry`) re-running extraction — PASSED
+- Result: `Tests run: 7, Failures: 0, Errors: 0, Skipped: 0` (`BUILD SUCCESS`).
+
+### Live HTTP, MySQL, and Website Verification
+- Uploaded mixed Batch `23` (`Step6-Live-Extraction-Check`) containing `live_scan_ocr.png` + `corrupted_sample.pdf`.
+- Confirmed `GET /api/invoices/32/text` returned `processingStatus: "TEXT_EXTRACTED"`, `extractionSource: "TESSERACT_OCR"`, and extracted `INVOICE: LIVE-OCR-2026`, `VENDOR: HYDERABAD TECH SUPPLIES`, `TOTAL DUE: INR 25400.00`.
+- Confirmed MySQL `invoices` table stored `TEXT_EXTRACTED` + `TESSERACT_OCR` for ID `32` and `FAILED` (`PDF file is corrupted or malformed and could not be parsed.`) for ID `33`.
+- Verified live website running at `http://localhost:5173/`.

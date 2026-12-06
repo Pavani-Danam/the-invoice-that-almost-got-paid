@@ -12,7 +12,7 @@ public class BatchStatusResponseDto {
     private int uploadedCount;
     private int queuedCount;
     private int processingCount;
-    private int storedForExtractionCount;
+    private int textExtractedCount;
     private int failedCount;
     private int remainingCount;
     private Instant createdAt;
@@ -40,8 +40,8 @@ public class BatchStatusResponseDto {
     public int getProcessingCount() { return processingCount; }
     public void setProcessingCount(int processingCount) { this.processingCount = processingCount; }
 
-    public int getStoredForExtractionCount() { return storedForExtractionCount; }
-    public void setStoredForExtractionCount(int storedForExtractionCount) { this.storedForExtractionCount = storedForExtractionCount; }
+    public int getTextExtractedCount() { return textExtractedCount; }
+    public void setTextExtractedCount(int textExtractedCount) { this.textExtractedCount = textExtractedCount; }
 
     public int getFailedCount() { return failedCount; }
     public void setFailedCount(int failedCount) { this.failedCount = failedCount; }

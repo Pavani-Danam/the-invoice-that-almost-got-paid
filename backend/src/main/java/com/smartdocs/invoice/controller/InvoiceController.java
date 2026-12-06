@@ -11,6 +11,7 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequestMapping("/api/invoices")
@@ -23,14 +24,17 @@ public class InvoiceController {
         this.uploadService = uploadService;
     }
 
-    /**
-     * Convenience single-invoice upload endpoint: automatically creates a batch of 1 and enqueues the file.
-     */
     @PostMapping(value = "/upload", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity uploadSingleInvoice(@RequestParam("file") MultipartFile file) {
         UploadBatch batch = uploadService.createBatch("Single-Upload");
         BatchStatusResponseDto response = uploadService.uploadFilesToBatch(batch.getId(), List.of(file));
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(response);
+    }
+
+    @GetMapping("/{id}/text")
+    public ResponseEntity getExtractedText(@PathVariable Long id) {
+        Map details = uploadService.getInvoiceExtractionDetails(id);
+        return ResponseEntity.ok(details);
     }
 
     @PostMapping("/{id}/retry")

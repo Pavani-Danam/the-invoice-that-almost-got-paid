@@ -137,6 +137,12 @@ public class Invoice {
     public String getPaymentStatus() { return paymentStatus; }
     public void setPaymentStatus(String paymentStatus) { this.paymentStatus = paymentStatus; }
 
+    public String getExtractionSource() { return extractionSource; }
+    public void setExtractionSource(String extractionSource) { this.extractionSource = extractionSource; }
+
+    public String getRawExtractedText() { return rawExtractedText; }
+    public void setRawExtractedText(String rawExtractedText) { this.rawExtractedText = rawExtractedText; }
+
     public String getErrorMessage() { return errorMessage; }
     public void setErrorMessage(String errorMessage) { this.errorMessage = errorMessage; }
 

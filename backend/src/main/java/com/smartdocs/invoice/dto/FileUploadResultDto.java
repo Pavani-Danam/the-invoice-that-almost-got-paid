@@ -6,6 +6,8 @@ public class FileUploadResultDto {
     private long fileSizeBytes;
     private String fileSha256;
     private String processingStatus;
+    private String extractionSource;
+    private int extractedCharacterCount;
     private String validationOutcome;
     private String reviewStatus;
     private String paymentStatus;
@@ -27,6 +29,12 @@ public class FileUploadResultDto {
 
     public String getProcessingStatus() { return processingStatus; }
     public void setProcessingStatus(String processingStatus) { this.processingStatus = processingStatus; }
+
+    public String getExtractionSource() { return extractionSource; }
+    public void setExtractionSource(String extractionSource) { this.extractionSource = extractionSource; }
+
+    public int getExtractedCharacterCount() { return extractedCharacterCount; }
+    public void setExtractedCharacterCount(int extractedCharacterCount) { this.extractedCharacterCount = extractedCharacterCount; }
 
     public String getValidationOutcome() { return validationOutcome; }
     public void setValidationOutcome(String validationOutcome) { this.validationOutcome = validationOutcome; }
