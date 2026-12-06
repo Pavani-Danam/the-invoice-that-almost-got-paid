@@ -1,0 +1,13 @@
+package com.smartdocs.invoice.repository;
+
+import com.smartdocs.invoice.entity.Invoice;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+import java.util.List;
+import java.util.Optional;
+
+public interface InvoiceRepository extends JpaRepository<Invoice, Long> {
+    List<Invoice> findByBatchIdOrderByIdAsc(Long batchId);
+    Optional<Invoice> findFirstByBatchIdAndFileSha256(Long batchId, String fileSha256);
+    long countByBatchIdAndProcessingStatus(Long batchId, String processingStatus);
+}

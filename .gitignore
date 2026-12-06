@@ -50,3 +50,7 @@ desktop.ini
 # Local Spring Boot secrets
 backend/src/main/resources/application-local.properties
 
+
+# Private uploaded invoice files
+backend/uploads/
+
