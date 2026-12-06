@@ -122,3 +122,7 @@
 ### Build & Live Verification
 - Frontend production build (`npm run build` in `frontend/`) succeeded cleanly.
 - Verified live `/api/invoices` connectivity, 200-file chunked batch upload and worker processing, and UI rendering at `http://localhost:5173/`.
+
+### Step 9 Integration Findings & Fix (2026-12-06)
+- Verified 200-file chunked batch upload (Batch #122) in 25-file chunks: processed 200/200 (emaining=0) in 31.8s without freezing or dropping files.
+- Caught and fixed HTTP 500 on GET /api/invoices by sorting indAll() results by invoice.id descending in InvoiceUploadService.getAllInvoices(...) instead of relying on derived query ordering; restart backend in Terminal 1 to load the updated build.

@@ -495,16 +495,33 @@ public class InvoiceUploadService {
 
 
     public List getAllInvoices(Long batchId) {
-        List source = (batchId != null)
-                ? invoiceRepository.findByBatchIdOrderByIdAsc(batchId)
-                : invoiceRepository.findAllByOrderByIdDesc();
+        List rawList = new ArrayList();
+        if (batchId != null) {
+            rawList.addAll(invoiceRepository.findByBatchIdOrderByIdAsc(batchId));
+        } else {
+            rawList.addAll(invoiceRepository.findAll());
+            rawList.sort((a, b) -> {
+                Long idA = ((Invoice) a).getId();
+                Long idB = ((Invoice) b).getId();
+                if (idA == null && idB == null) return 0;
+                if (idA == null) return 1;
+                if (idB == null) return -1;
+                return idB.compareTo(idA);
+            });
+        }
+
         List result = new ArrayList();
-        for (Object obj : source) {
+        for (Object obj : rawList) {
             Invoice inv = (Invoice) obj;
             Map row = new LinkedHashMap();
             row.put("invoiceId", inv.getId());
-            row.put("batchId", inv.getBatch() != null ? inv.getBatch().getId() : null);
-            row.put("batchName", inv.getBatch() != null ? inv.getBatch().getBatchName() : null);
+            try {
+                row.put("batchId", inv.getBatch() != null ? inv.getBatch().getId() : null);
+                row.put("batchName", inv.getBatch() != null ? inv.getBatch().getBatchName() : null);
+            } catch (Exception ignored) {
+                row.put("batchId", null);
+                row.put("batchName", null);
+            }
             row.put("originalFilename", inv.getOriginalFilename());
             row.put("fileSizeBytes", inv.getFileSizeBytes());
             row.put("processingStatus", inv.getProcessingStatus());
@@ -515,8 +532,8 @@ public class InvoiceUploadService {
             row.put("paymentStatus", inv.getPaymentStatus());
             row.put("vendorName", inv.getVendorName());
             row.put("invoiceNumber", inv.getInvoiceNumber());
-            row.put("invoiceDate", inv.getInvoiceDate());
-            row.put("dueDate", inv.getDueDate());
+            row.put("invoiceDate", inv.getInvoiceDate() != null ? inv.getInvoiceDate().toString() : null);
+            row.put("dueDate", inv.getDueDate() != null ? inv.getDueDate().toString() : null);
             row.put("currency", inv.getCurrency());
             row.put("poNumber", inv.getPoNumber());
             row.put("subtotal", inv.getSubtotal());
@@ -524,14 +541,21 @@ public class InvoiceUploadService {
             row.put("discountAmount", inv.getDiscountAmount());
             row.put("totalAmount", inv.getTotalAmount());
             row.put("errorMessage", inv.getErrorMessage());
-            row.put("validationIssueCount", inv.getId() != null ? validationIssueRepository.findByInvoiceIdOrderByIdAsc(inv.getId()).size() : 0);
-            row.put("createdAt", inv.getCreatedAt());
-            row.put("updatedAt", inv.getUpdatedAt());
+            int issueCount = 0;
+            try {
+                if (inv.getId() != null) {
+                    issueCount = validationIssueRepository.findByInvoiceIdOrderByIdAsc(inv.getId()).size();
+                }
+            } catch (Exception ignored) {
+                issueCount = 0;
+            }
+            row.put("validationIssueCount", issueCount);
+            row.put("createdAt", inv.getCreatedAt() != null ? inv.getCreatedAt().toString() : null);
+            row.put("updatedAt", inv.getUpdatedAt() != null ? inv.getUpdatedAt().toString() : null);
             result.add(row);
         }
         return result;
     }
-
     public BatchStatusResponseDto getBatchStatus(Long batchId) {
         UploadBatch batch = batchRepository.findById(batchId)
                 .orElseThrow(() -> new IllegalArgumentException("Batch not found: " + batchId));
