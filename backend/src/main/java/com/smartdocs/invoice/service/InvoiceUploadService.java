@@ -83,10 +83,7 @@ public class InvoiceUploadService {
             throw new IllegalArgumentException("At least one invoice file must be provided.");
         }
 
-        int existingCount = invoiceRepository.findByBatchIdOrderByIdAsc(batchId).size();
-        if (existingCount + files.size() > MAX_FILES_PER_BATCH) {
-            throw new IllegalArgumentException("Batch limit exceeded. Maximum " + MAX_FILES_PER_BATCH + " files allowed per batch.");
-        }
+        // Unlimited files supported per batch
 
         List results = new ArrayList();
         List queuedIdsToProcess = new ArrayList();

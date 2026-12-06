@@ -1,4 +1,4 @@
-﻿import { useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -363,7 +363,7 @@ export default function App() {
         {/* Bulk Upload Dropzone & Batch Progress */}
         <section className="panel" aria-label="Bulk invoice upload">
           <div className="panel-header">
-            <h2 className="panel-title">Bulk Invoice Upload (1 to 300 Files)</h2>
+            <h2 className="panel-title">Bulk Invoice Upload (Unlimited Files)</h2>
             <button
               type="button"
               className="btn btn-primary"
@@ -410,7 +410,7 @@ export default function App() {
           >
             <UploadCloud size={28} color="#1e3a5f" />
             <p className="dropzone-title">
-              Drag & drop up to 300 invoices here, or click to select files in one action
+              Drag & drop unlimited invoices here, or click to select files in one action
             </p>
             <p className="dropzone-hint">
               Supported: PDF, PNG, JPG, JPEG (max 10 MB per file). Automatically detects INR (₹), USD ($), and other currencies.
