@@ -126,3 +126,9 @@
 ### Step 9 Integration Findings & Fix (2026-12-06)
 - Verified 200-file chunked batch upload (Batch #122) in 25-file chunks: processed 200/200 (emaining=0) in 31.8s without freezing or dropping files.
 - Caught and fixed HTTP 500 on GET /api/invoices by sorting indAll() results by invoice.id descending in InvoiceUploadService.getAllInvoices(...) instead of relying on derived query ordering; restart backend in Terminal 1 to load the updated build.
+## Step 10 — Invoice Detail & Human-Review Workflow (2026-12-06)
+- Added `ReviewDecision` entity and `ReviewDecisionRepository` (`review_decisions` table).
+- Added `PUT /api/invoices/{id}` for saving edited extracted fields and line items with deterministic backend recalculation and re-validation.
+- Added `POST /api/invoices/{id}/review` for recording reviewer decisions (`CLEARED_FOR_HANDOFF`, `HELD_FOR_REVIEW`, `REJECTED`), requiring a non-empty reviewer name and notes on hold/reject, while keeping `paymentStatus` fixed as `EXTERNAL_NOT_CONNECTED` and never executing payments.
+- Upgraded `frontend/src/App.jsx` detail workbench to display extracted fields, missing/uncertain notes, line items (with add/remove line support), validation findings, field editing/re-validation, and human-review decision recording without losing unsaved edits on error.
+- Verified backend compilation (`mvn test-compile` -> `BUILD SUCCESS`), frontend build (`npm run build`), `GET /api/invoices/141/extracted` (`HTTP 200`), invalid field/reviewer inputs (`HTTP 400`), and `POST /api/invoices/141/review` (`HTTP 200`, `reviewStatus: HELD_FOR_REVIEW`, `paymentStatus: EXTERNAL_NOT_CONNECTED`).

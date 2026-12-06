@@ -3,11 +3,13 @@ package com.smartdocs.invoice.service;
 import com.smartdocs.invoice.dto.BatchStatusResponseDto;
 import com.smartdocs.invoice.dto.FileUploadResultDto;
 import com.smartdocs.invoice.entity.Invoice;
+import com.smartdocs.invoice.entity.ReviewDecision;
 import com.smartdocs.invoice.entity.InvoiceLineItem;
 import com.smartdocs.invoice.entity.UploadBatch;
 import com.smartdocs.invoice.entity.ValidationIssue;
 import com.smartdocs.invoice.repository.InvoiceLineItemRepository;
 import com.smartdocs.invoice.repository.InvoiceRepository;
+import com.smartdocs.invoice.repository.ReviewDecisionRepository;
 import com.smartdocs.invoice.repository.UploadBatchRepository;
 import com.smartdocs.invoice.repository.ValidationIssueRepository;
 import jakarta.annotation.PreDestroy;
@@ -16,6 +18,9 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.LocalDate;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -46,6 +51,7 @@ public class InvoiceUploadService {
     private final InvoiceRepository invoiceRepository;
     private final InvoiceLineItemRepository lineItemRepository;
     private final ValidationIssueRepository validationIssueRepository;
+    private final ReviewDecisionRepository reviewDecisionRepository;
     private final DocumentTextExtractionService textExtractionService;
     private final StructuredInvoiceExtractionService structuredExtractionService;
     private final InvoiceValidationService validationService;
@@ -59,6 +65,7 @@ public class InvoiceUploadService {
             InvoiceRepository invoiceRepository,
             InvoiceLineItemRepository lineItemRepository,
             ValidationIssueRepository validationIssueRepository,
+            ReviewDecisionRepository reviewDecisionRepository,
             DocumentTextExtractionService textExtractionService,
             StructuredInvoiceExtractionService structuredExtractionService,
             InvoiceValidationService validationService,
@@ -69,6 +76,7 @@ public class InvoiceUploadService {
         this.invoiceRepository = invoiceRepository;
         this.lineItemRepository = lineItemRepository;
         this.validationIssueRepository = validationIssueRepository;
+        this.reviewDecisionRepository = reviewDecisionRepository;
         this.textExtractionService = textExtractionService;
         this.structuredExtractionService = structuredExtractionService;
         this.validationService = validationService;
@@ -407,6 +415,162 @@ public class InvoiceUploadService {
         return mapInvoiceToResultDto(saved, true, false, "Invoice re-queued for extraction and validation.");
     }
 
+    public Map<String, Object> updateInvoiceFieldsAndRevalidate(Long invoiceId, Map<String, Object> payload) {
+        if (payload == null) {
+            throw new IllegalArgumentException("Request body is required.");
+        }
+        Invoice inv = invoiceRepository.findById(invoiceId)
+                .orElseThrow(() -> new IllegalArgumentException("Invoice not found: " + invoiceId));
+
+        if (payload.containsKey("vendorName")) {
+            String v = payload.get("vendorName") != null ? payload.get("vendorName").toString().trim() : null;
+            inv.setVendorName(v == null || v.isEmpty() ? null : v);
+        }
+        if (payload.containsKey("invoiceNumber")) {
+            String n = payload.get("invoiceNumber") != null ? payload.get("invoiceNumber").toString().trim() : null;
+            inv.setInvoiceNumber(n == null || n.isEmpty() ? null : n);
+        }
+        if (payload.containsKey("invoiceDate")) {
+            String d = payload.get("invoiceDate") != null ? payload.get("invoiceDate").toString().trim() : "";
+            inv.setInvoiceDate(d.isEmpty() ? null : LocalDate.parse(d));
+        }
+        if (payload.containsKey("dueDate")) {
+            String dd = payload.get("dueDate") != null ? payload.get("dueDate").toString().trim() : "";
+            inv.setDueDate(dd.isEmpty() ? null : LocalDate.parse(dd));
+        }
+        if (payload.containsKey("currency")) {
+            String c = payload.get("currency") != null ? payload.get("currency").toString().trim().toUpperCase() : null;
+            inv.setCurrency(c == null || c.isEmpty() ? null : c);
+        }
+        if (payload.containsKey("poNumber")) {
+            String po = payload.get("poNumber") != null ? payload.get("poNumber").toString().trim() : null;
+            inv.setPoNumber(po == null || po.isEmpty() ? null : po);
+        }
+
+        BigDecimal subtotal = parseNullableDecimal(payload.get("subtotal"), "subtotal");
+        BigDecimal taxAmount = parseNullableDecimal(payload.get("taxAmount"), "taxAmount");
+        BigDecimal discountAmount = parseNullableDecimal(payload.get("discountAmount"), "discountAmount");
+        BigDecimal totalAmount = parseNullableDecimal(payload.get("totalAmount"), "totalAmount");
+
+        List incomingItems = null;
+        if (payload.get("lineItems") instanceof List) {
+            incomingItems = (List) payload.get("lineItems");
+        }
+
+        if (incomingItems != null) {
+            lineItemRepository.deleteByInvoiceId(invoiceId);
+            BigDecimal computedLineSum = BigDecimal.ZERO;
+            boolean anyLineAmount = false;
+            int lineIdx = 1;
+            for (Object rawObj : incomingItems) {
+                if (rawObj == null) continue;
+                Map rawItem = (Map) rawObj;
+                String desc = rawItem.get("description") != null ? rawItem.get("description").toString().trim() : "";
+                BigDecimal qty = parseNullableDecimal(rawItem.get("quantity"), "lineItems[" + lineIdx + "].quantity");
+                BigDecimal unitPrice = parseNullableDecimal(rawItem.get("unitPrice"), "lineItems[" + lineIdx + "].unitPrice");
+                BigDecimal lineAmount = parseNullableDecimal(rawItem.get("lineAmount"), "lineItems[" + lineIdx + "].lineAmount");
+
+                if (lineAmount == null && qty != null && unitPrice != null) {
+                    lineAmount = qty.multiply(unitPrice).setScale(2, RoundingMode.HALF_UP);
+                }
+
+                InvoiceLineItem li = new InvoiceLineItem();
+                li.setInvoice(inv);
+                li.setLineNumber(lineIdx++);
+                li.setDescription(desc.isEmpty() ? null : desc);
+                li.setQuantity(qty);
+                li.setUnitPrice(unitPrice);
+                li.setLineAmount(lineAmount);
+                lineItemRepository.save(li);
+
+                if (lineAmount != null) {
+                    computedLineSum = computedLineSum.add(lineAmount);
+                    anyLineAmount = true;
+                }
+            }
+            if (payload.get("subtotal") == null && anyLineAmount) {
+                subtotal = computedLineSum.setScale(2, RoundingMode.HALF_UP);
+            }
+        }
+
+        if (payload.containsKey("subtotal")) {
+            inv.setSubtotal(subtotal);
+        } else if (subtotal != null) {
+            inv.setSubtotal(subtotal);
+        }
+        if (payload.containsKey("taxAmount")) {
+            inv.setTaxAmount(taxAmount);
+        }
+        if (payload.containsKey("discountAmount")) {
+            inv.setDiscountAmount(discountAmount);
+        }
+
+        if (payload.get("totalAmount") == null && inv.getSubtotal() != null) {
+            BigDecimal sub = inv.getSubtotal();
+            BigDecimal tax = inv.getTaxAmount() != null ? inv.getTaxAmount() : BigDecimal.ZERO;
+            BigDecimal disc = inv.getDiscountAmount() != null ? inv.getDiscountAmount() : BigDecimal.ZERO;
+            inv.setTotalAmount(sub.add(tax).subtract(disc).setScale(2, RoundingMode.HALF_UP));
+        } else if (payload.containsKey("totalAmount")) {
+            inv.setTotalAmount(totalAmount);
+        }
+
+        inv.setProcessingStatus("COMPLETED");
+        inv.setPaymentStatus("EXTERNAL_NOT_CONNECTED");
+        invoiceRepository.save(inv);
+
+        validationService.validateAndPersist(invoiceId, List.of());
+        if (inv.getBatch() != null) {
+            refreshBatchCounters(inv.getBatch().getId());
+        }
+        return getInvoiceExtractionDetails(invoiceId);
+    }
+
+    public Map<String, Object> recordReviewDecision(Long invoiceId, Map<String, Object> payload) {
+        if (payload == null) {
+            throw new IllegalArgumentException("Review payload is required.");
+        }
+        Invoice inv = invoiceRepository.findById(invoiceId)
+                .orElseThrow(() -> new IllegalArgumentException("Invoice not found: " + invoiceId));
+
+        String decision = payload.get("decision") != null ? payload.get("decision").toString().trim().toUpperCase() : "";
+        String reviewerName = payload.get("reviewerName") != null ? payload.get("reviewerName").toString().trim() : "";
+        String notes = payload.get("notes") != null ? payload.get("notes").toString().trim() : "";
+
+        if (reviewerName.isEmpty()) {
+            throw new IllegalArgumentException("Reviewer name is required before recording a review decision.");
+        }
+        if (!"CLEARED_FOR_HANDOFF".equals(decision) && !"HELD_FOR_REVIEW".equals(decision) && !"REJECTED".equals(decision)) {
+            throw new IllegalArgumentException("Unsupported decision: " + decision);
+        }
+        if (("HELD_FOR_REVIEW".equals(decision) || "REJECTED".equals(decision)) && notes.isEmpty()) {
+            throw new IllegalArgumentException("A review note is required when holding or rejecting an invoice.");
+        }
+
+        ReviewDecision rd = new ReviewDecision();
+        rd.setInvoiceId(invoiceId);
+        rd.setDecision(decision);
+        rd.setReviewerName(reviewerName);
+        rd.setNotes(notes.isEmpty() ? null : notes);
+        reviewDecisionRepository.save(rd);
+
+        inv.setReviewStatus(decision);
+        inv.setPaymentStatus("EXTERNAL_NOT_CONNECTED");
+        invoiceRepository.save(inv);
+
+        return getInvoiceExtractionDetails(invoiceId);
+    }
+
+    private BigDecimal parseNullableDecimal(Object raw, String field) {
+        if (raw == null) return null;
+        String s = raw.toString().trim();
+        if (s.isEmpty()) return null;
+        try {
+            return new BigDecimal(s);
+        } catch (NumberFormatException ex) {
+            throw new IllegalArgumentException("Invalid numeric value for " + field + ": " + s);
+        }
+    }
+
     public InvoiceValidationService.ValidationSummary revalidateInvoice(Long invoiceId) {
         Map<String, Object> cachedMeta = extractionNotesByInvoiceId.getOrDefault(invoiceId, Collections.emptyMap());
         @SuppressWarnings("unchecked")
@@ -482,7 +646,22 @@ public class InvoiceUploadService {
         fields.put("totalAmount", inv.getTotalAmount());
         body.put("extractedFields", fields);
         body.put("lineItems", itemMaps);
-        body.put("validationIssues", issueMaps);
+        List revList = new ArrayList();
+        try {
+            revList.addAll(reviewDecisionRepository.findByInvoiceIdOrderByIdDesc(invoiceId));
+        } catch (Exception ignored) {
+            revList = List.of();
+        }
+        List revMaps = new ArrayList();
+        for (Object rdObj : revList) {
+            ReviewDecision rd = (ReviewDecision) rdObj;
+            Map rm = new LinkedHashMap();
+            rm.put("decision", rd.getDecision());
+            rm.put("reviewerName", rd.getReviewerName());
+            rm.put("notes", rd.getNotes());
+            rm.put("decidedAt", rd.getDecidedAt() != null ? rd.getDecidedAt().toString() : null);
+        }
+
         body.put("missingFields", cachedMeta.getOrDefault("missingFields", Collections.emptyList()));
         body.put("uncertainOrConflictingFields", cachedMeta.getOrDefault("uncertainOrConflictingFields", Collections.emptyList()));
         body.put("rawExtractedText", inv.getRawExtractedText());

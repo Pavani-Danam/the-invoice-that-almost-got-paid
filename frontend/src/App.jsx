@@ -6,10 +6,13 @@ import {
   FileText,
   FolderUp,
   Loader2,
+  Plus,
   RefreshCw,
   RotateCcw,
+  Save,
   Search,
   ShieldAlert,
+  Trash2,
   X,
 } from "lucide-react";
 
@@ -67,7 +70,7 @@ function getExtension(filename = "") {
 }
 
 function formatMoney(amount, currency) {
-  if (amount === null || amount === undefined || Number.isNaN(Number(amount))) {
+  if (amount === null || amount === undefined || amount === "" || Number.isNaN(Number(amount))) {
     return "—";
   }
   const num = Number(amount);
@@ -118,9 +121,34 @@ function formatOutcomeBadge(outcome, processingStatus) {
 
 function formatReviewStatus(status) {
   if (!status || status === "NOT_REVIEWED") return "Not Reviewed";
-  if (status === "CLEARED_FOR_HANDOFF") return "Cleared for Handoff";
-  if (status === "HELD_FOR_REVIEW") return "Held for Review";
+  if (status === "CLEARED_FOR_HANDOFF") return "Cleared for Payment Handoff";
+  if (status === "HELD_FOR_REVIEW") return "Hold / Needs Vendor Clarification";
+  if (status === "REJECTED") return "Rejected";
   return status.replace(/_/g, " ");
+}
+
+function buildEditFormState(detail) {
+  const f = detail?.extractedFields || {};
+  const items = Array.isArray(detail?.lineItems) ? detail.lineItems : [];
+  return {
+    vendorName: f.vendorName ?? detail?.vendorName ?? "",
+    invoiceNumber: f.invoiceNumber ?? detail?.invoiceNumber ?? "",
+    invoiceDate: f.invoiceDate ? String(f.invoiceDate).slice(0, 10) : detail?.invoiceDate ? String(detail.invoiceDate).slice(0, 10) : "",
+    dueDate: f.dueDate ? String(f.dueDate).slice(0, 10) : detail?.dueDate ? String(detail.dueDate).slice(0, 10) : "",
+    currency: f.currency ?? detail?.currency ?? "",
+    poNumber: f.poNumber ?? detail?.poNumber ?? "",
+    subtotal: f.subtotal !== null && f.subtotal !== undefined ? String(f.subtotal) : detail?.subtotal !== null && detail?.subtotal !== undefined ? String(detail.subtotal) : "",
+    taxAmount: f.taxAmount !== null && f.taxAmount !== undefined ? String(f.taxAmount) : detail?.taxAmount !== null && detail?.taxAmount !== undefined ? String(detail.taxAmount) : "",
+    discountAmount: f.discountAmount !== null && f.discountAmount !== undefined ? String(f.discountAmount) : detail?.discountAmount !== null && detail?.discountAmount !== undefined ? String(detail.discountAmount) : "",
+    totalAmount: f.totalAmount !== null && f.totalAmount !== undefined ? String(f.totalAmount) : detail?.totalAmount !== null && detail?.totalAmount !== undefined ? String(detail.totalAmount) : "",
+    lineItems: items.map((li, idx) => ({
+      lineNumber: li.lineNumber ?? idx + 1,
+      description: li.description ?? "",
+      quantity: li.quantity !== null && li.quantity !== undefined ? String(li.quantity) : "",
+      unitPrice: li.unitPrice !== null && li.unitPrice !== undefined ? String(li.unitPrice) : "",
+      lineAmount: li.lineAmount !== null && li.lineAmount !== undefined ? String(li.lineAmount) : "",
+    })),
+  };
 }
 
 export default function App() {
@@ -146,8 +174,19 @@ export default function App() {
   const [retryingIds, setRetryingIds] = useState({});
 
   const [selectedInvoice, setSelectedInvoice] = useState(null);
+  const [editForm, setEditForm] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
+  const [savingEdits, setSavingEdits] = useState(false);
+  const [editSaveMessage, setEditSaveMessage] = useState("");
+  const [editSaveError, setEditSaveError] = useState("");
+
+  const [reviewerName, setReviewerName] = useState("");
+  const [reviewDecisionChoice, setReviewDecisionChoice] = useState("CLEARED_FOR_HANDOFF");
+  const [reviewNotes, setReviewNotes] = useState("");
+  const [submittingReview, setSubmittingReview] = useState(false);
+  const [reviewMessage, setReviewMessage] = useState("");
+  const [reviewError, setReviewError] = useState("");
 
   const fetchInvoices = useCallback(async ({ silent = false } = {}) => {
     if (!silent) {
@@ -351,9 +390,30 @@ export default function App() {
   );
 
   const handleInspectInvoice = useCallback(async (row) => {
+    setEditSaveMessage("");
+    setEditSaveError("");
+    setReviewMessage("");
+    setReviewError("");
+    setDetailError("");
+
     if (row.isSamplePreview) {
-      setSelectedInvoice({
+      const sampleDetail = {
         ...row,
+        extractedFields: {
+          vendorName: row.vendorName,
+          invoiceNumber: row.invoiceNumber,
+          invoiceDate: row.invoiceDate,
+          dueDate: null,
+          currency: row.currency,
+          poNumber: null,
+          subtotal: row.totalAmount,
+          taxAmount: null,
+          discountAmount: null,
+          totalAmount: row.totalAmount,
+        },
+        lineItems: [],
+        missingFields: [],
+        uncertainOrConflictingFields: [],
         validationIssues:
           row.validationOutcome === "NEEDS_HUMAN_REVIEW"
             ? [
@@ -366,13 +426,14 @@ export default function App() {
                 },
               ]
             : [],
-      });
-      setDetailError("");
+        reviewDecisions: [],
+      };
+      setSelectedInvoice(sampleDetail);
+      setEditForm(buildEditFormState(sampleDetail));
       return;
     }
 
     setDetailLoading(true);
-    setDetailError("");
     try {
       const res = await fetch(`${API_BASE}/api/invoices/${row.invoiceId}/extracted`);
       if (!res.ok) {
@@ -380,12 +441,109 @@ export default function App() {
       }
       const data = await res.json();
       setSelectedInvoice(data);
+      setEditForm(buildEditFormState(data));
+      if (data.reviewStatus && data.reviewStatus !== "NOT_REVIEWED") {
+        setReviewDecisionChoice(data.reviewStatus);
+      } else {
+        setReviewDecisionChoice("CLEARED_FOR_HANDOFF");
+      }
+      setReviewNotes("");
     } catch (err) {
       setDetailError(err?.message || "Failed to load invoice verification details.");
     } finally {
       setDetailLoading(false);
     }
   }, []);
+
+  const handleSaveCorrections = async (e) => {
+    e.preventDefault();
+    if (!selectedInvoice || !editForm || savingEdits) return;
+    if (selectedInvoice.isSamplePreview) {
+      setEditSaveError("Sample preview items are read-only. Switch to Live Backend Data to edit persisted invoices.");
+      return;
+    }
+
+    setSavingEdits(true);
+    setEditSaveMessage("");
+    setEditSaveError("");
+    try {
+      const payload = {
+        vendorName: editForm.vendorName,
+        invoiceNumber: editForm.invoiceNumber,
+        invoiceDate: editForm.invoiceDate || null,
+        dueDate: editForm.dueDate || null,
+        currency: editForm.currency || null,
+        poNumber: editForm.poNumber || null,
+        subtotal: editForm.subtotal === "" ? null : editForm.subtotal,
+        taxAmount: editForm.taxAmount === "" ? null : editForm.taxAmount,
+        discountAmount: editForm.discountAmount === "" ? null : editForm.discountAmount,
+        totalAmount: editForm.totalAmount === "" ? null : editForm.totalAmount,
+        lineItems: editForm.lineItems.map((li, idx) => ({
+          lineNumber: idx + 1,
+          description: li.description,
+          quantity: li.quantity === "" ? null : li.quantity,
+          unitPrice: li.unitPrice === "" ? null : li.unitPrice,
+          lineAmount: li.lineAmount === "" ? null : li.lineAmount,
+        })),
+      };
+
+      const res = await fetch(`${API_BASE}/api/invoices/${selectedInvoice.invoiceId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json();
+      if (!res.ok) {
+        throw new Error(body?.error || `Failed to save edits (HTTP ${res.status})`);
+      }
+
+      setSelectedInvoice(body);
+      setEditForm(buildEditFormState(body));
+      setEditSaveMessage("Extracted fields saved and re-validated deterministically on backend.");
+      await fetchInvoices({ silent: true });
+    } catch (err) {
+      setEditSaveError(`${err?.message || "Save failed."} Your edits are preserved—fix the value or retry.`);
+    } finally {
+      setSavingEdits(false);
+    }
+  };
+
+  const handleRecordReview = async (e) => {
+    e.preventDefault();
+    if (!selectedInvoice || submittingReview) return;
+    if (selectedInvoice.isSamplePreview) {
+      setReviewError("Sample preview items cannot record persisted review decisions.");
+      return;
+    }
+
+    setSubmittingReview(true);
+    setReviewMessage("");
+    setReviewError("");
+    try {
+      const res = await fetch(`${API_BASE}/api/invoices/${selectedInvoice.invoiceId}/review`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          decision: reviewDecisionChoice,
+          reviewerName: reviewerName.trim(),
+          notes: reviewNotes.trim(),
+        }),
+      });
+      const body = await res.json();
+      if (!res.ok) {
+        throw new Error(body?.error || `Failed to record review decision (HTTP ${res.status})`);
+      }
+
+      setSelectedInvoice(body);
+      setReviewMessage("Human review decision recorded.");
+      setReviewNotes("");
+      await fetchInvoices({ silent: true });
+    } catch (err) {
+      setReviewError(`${err?.message || "Could not record review decision."} Your inputs are preserved—retry.`);
+    } finally {
+      setSubmittingReview(false);
+    }
+  };
 
   const displayedSource = showSamplePreview ? SAMPLE_DEMO_INVOICES : invoices;
 
@@ -478,6 +636,14 @@ export default function App() {
     setVendorFilter("ALL");
     setDateFilter("");
   };
+
+  const detailFields = selectedInvoice?.extractedFields || {};
+  const missingList = Array.isArray(selectedInvoice?.missingFields) ? selectedInvoice.missingFields : [];
+  const uncertainList = Array.isArray(selectedInvoice?.uncertainOrConflictingFields)
+    ? selectedInvoice.uncertainOrConflictingFields
+    : [];
+  const issuesList = Array.isArray(selectedInvoice?.validationIssues) ? selectedInvoice.validationIssues : [];
+  const reviewHistory = Array.isArray(selectedInvoice?.reviewDecisions) ? selectedInvoice.reviewDecisions : [];
 
   return (
     <div style={{ minHeight: "100vh", backgroundColor: "var(--bg-canvas)", color: "var(--text-primary)" }}>
@@ -619,7 +785,6 @@ export default function App() {
           </div>
         )}
 
-        {/* 5 KPI Summary Cards */}
         <section
           aria-label="Invoice Summary"
           style={{
@@ -659,7 +824,6 @@ export default function App() {
           })}
         </section>
 
-        {/* Bulk Upload Dropzone */}
         <section
           aria-label="Bulk Invoice Upload"
           onDragOver={(e) => {
@@ -757,7 +921,6 @@ export default function App() {
           )}
         </section>
 
-        {/* Ledger Table & Filters */}
         <section
           aria-label="Invoice Verification Ledger"
           style={{
@@ -902,10 +1065,7 @@ export default function App() {
                     const badge = formatOutcomeBadge(inv.validationOutcome, inv.processingStatus);
                     const isFailed = inv.processingStatus === "FAILED" || inv.validationOutcome === "FAILED";
                     return (
-                      <tr
-                        key={inv.invoiceId}
-                        style={{ borderBottom: "1px solid var(--border-hairline)" }}
-                      >
+                      <tr key={inv.invoiceId} style={{ borderBottom: "1px solid var(--border-hairline)" }}>
                         <td style={{ padding: "10px 12px" }}>
                           <span
                             style={{
@@ -1002,102 +1162,456 @@ export default function App() {
           )}
         </section>
 
-        {/* Inspection Drawer / Panel */}
         {(selectedInvoice || detailLoading || detailError) && (
           <section
-            aria-label="Invoice Verification Detail"
+            aria-label="Invoice Detail and Human Review Workbench"
             style={{
               backgroundColor: "var(--bg-surface)",
               border: "1px solid var(--border-hairline)",
               borderRadius: "8px",
-              padding: "18px",
+              padding: "20px",
             }}
           >
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
-              <h3 style={{ margin: 0, fontSize: "16px", fontWeight: 600 }}>
-                {selectedInvoice
-                  ? `Invoice #${selectedInvoice.invoiceId} — ${selectedInvoice.originalFilename || "Details"}`
-                  : "Invoice Verification Details"}
-              </h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "14px" }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: "18px", fontWeight: 600 }}>
+                  {selectedInvoice
+                    ? `Invoice #${selectedInvoice.invoiceId} — ${selectedInvoice.originalFilename || "Verification Dossier"}`
+                    : "Invoice Verification Dossier"}
+                </h3>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "14px", fontSize: "12px", color: "var(--text-secondary)", marginTop: "4px" }}>
+                  <span>Processing Status: <strong>{selectedInvoice?.processingStatus || "—"}</strong></span>
+                  <span>Validation Outcome: <strong>{selectedInvoice?.validationOutcomeLabel || selectedInvoice?.validationOutcome || "—"}</strong></span>
+                  <span>Human Review Status: <strong>{formatReviewStatus(selectedInvoice?.reviewStatus)}</strong></span>
+                  <span>Payment Status: <strong>External — Not Connected</strong></span>
+                  <span>Extraction Source: <strong>{selectedInvoice?.extractionSource || "Not recorded"}</strong></span>
+                </div>
+              </div>
               <button
                 type="button"
                 aria-label="Close details"
                 onClick={() => {
                   setSelectedInvoice(null);
+                  setEditForm(null);
                   setDetailError("");
                 }}
                 style={{
                   backgroundColor: "transparent",
                   border: "1px solid var(--border-hairline)",
                   borderRadius: "6px",
-                  padding: "4px 8px",
+                  padding: "5px 9px",
                   cursor: "pointer",
                 }}
               >
-                <X size={15} />
+                <X size={16} />
               </button>
             </div>
 
-            {detailLoading && <div style={{ color: "var(--text-secondary)" }}>Loading extracted fields &amp; findings...</div>}
+            {detailLoading && <div style={{ color: "var(--text-secondary)" }}>Loading stored invoice fields and findings...</div>}
             {detailError && <div style={{ color: "var(--status-failed-fg)" }}>{detailError}</div>}
 
-            {selectedInvoice && !detailLoading && (
-              <div style={{ display: "grid", gap: "12px" }}>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: "12px", fontSize: "12px", color: "var(--text-secondary)" }}>
-                  <span>Processing: <strong>{selectedInvoice.processingStatus}</strong></span>
-                  <span>Extraction Source: <strong>{selectedInvoice.extractionSource || "N/A"}</strong></span>
-                  <span>Outcome: <strong>{selectedInvoice.validationOutcomeLabel || selectedInvoice.validationOutcome}</strong></span>
-                  <span>Review Status: <strong>{formatReviewStatus(selectedInvoice.reviewStatus)}</strong></span>
-                  <span>Payment Status: <strong>External — Not Connected</strong></span>
-                </div>
+            {selectedInvoice && !detailLoading && editForm && (
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))",
+                  gap: "20px",
+                  alignItems: "start",
+                }}
+              >
+                {/* Left Column: Validation Findings, Missing/Uncertain Notes & Human Review Decision */}
+                <div style={{ display: "grid", gap: "16px" }}>
+                  <div style={{ backgroundColor: "var(--bg-subtle)", border: "1px solid var(--border-hairline)", borderRadius: "8px", padding: "14px" }}>
+                    <div style={{ fontWeight: 600, fontSize: "14px", marginBottom: "8px" }}>
+                      Validation Findings &amp; Warnings ({issuesList.length})
+                    </div>
 
-                {selectedInvoice.errorMessage && (
-                  <div
+                    {missingList.length > 0 && (
+                      <div style={{ marginBottom: "8px", fontSize: "12px", color: "var(--status-review-fg)" }}>
+                        <strong>Missing extracted fields:</strong> {missingList.join(", ")}
+                      </div>
+                    )}
+                    {uncertainList.length > 0 && (
+                      <div style={{ marginBottom: "8px", fontSize: "12px", color: "var(--status-review-fg)" }}>
+                        <strong>Uncertain / conflicting notes:</strong> {uncertainList.join(" | ")}
+                      </div>
+                    )}
+
+                    {issuesList.length === 0 ? (
+                      <div style={{ fontSize: "13px", color: "var(--status-clear-fg)" }}>
+                        No deterministic rule findings recorded. Human review is still required before any external payment handoff.
+                      </div>
+                    ) : (
+                      <div style={{ display: "grid", gap: "8px" }}>
+                        {issuesList.map((issue, idx) => (
+                          <div
+                            key={issue.id ?? idx}
+                            style={{
+                              backgroundColor: "var(--bg-surface)",
+                              border: "1px solid var(--border-hairline)",
+                              borderRadius: "6px",
+                              padding: "10px 12px",
+                              fontSize: "13px",
+                            }}
+                          >
+                            <div style={{ fontWeight: 600 }}>
+                              [{issue.severity || "WARNING"}] {issue.ruleCode} {issue.fieldName ? `(${issue.fieldName})` : ""}
+                            </div>
+                            <div style={{ marginTop: "4px" }}>What was found: {issue.whatWasFound}</div>
+                            <div style={{ marginTop: "2px", color: "var(--text-secondary)" }}>
+                              Why it matters: {issue.whyItMatters}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Human Review Decision Form */}
+                  <form
+                    onSubmit={handleRecordReview}
                     style={{
-                      backgroundColor: "var(--status-failed-bg)",
-                      color: "var(--status-failed-fg)",
-                      padding: "10px 12px",
-                      borderRadius: "6px",
-                      fontSize: "13px",
+                      backgroundColor: "var(--bg-surface)",
+                      border: "1px solid var(--border-hairline)",
+                      borderRadius: "8px",
+                      padding: "14px",
+                      display: "grid",
+                      gap: "10px",
                     }}
                   >
-                    {selectedInvoice.errorMessage}
-                  </div>
-                )}
-
-                <div>
-                  <div style={{ fontWeight: 600, marginBottom: "6px" }}>
-                    Validation Findings ({(selectedInvoice.validationIssues || []).length})
-                  </div>
-                  {(selectedInvoice.validationIssues || []).length === 0 ? (
-                    <div style={{ fontSize: "13px", color: "var(--status-clear-fg)" }}>
-                      No deterministic rule issues recorded (requires human review before payment handoff).
+                    <div style={{ fontWeight: 600, fontSize: "14px" }}>Human Review Decision</div>
+                    <div style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                      Records a review decision only. No payments are executed or confirmed by this system.
                     </div>
-                  ) : (
-                    <div style={{ display: "grid", gap: "8px" }}>
-                      {selectedInvoice.validationIssues.map((issue, idx) => (
+
+                    <label style={{ display: "grid", gap: "4px", fontSize: "12px", fontWeight: 500 }}>
+                      Reviewer Name (Required)
+                      <input
+                        type="text"
+                        value={reviewerName}
+                        onChange={(e) => setReviewerName(e.target.value)}
+                        placeholder="Enter your name"
+                        style={{ padding: "7px 10px", borderRadius: "6px", border: "1px solid var(--border-hairline)", fontSize: "13px" }}
+                      />
+                    </label>
+
+                    <label style={{ display: "grid", gap: "4px", fontSize: "12px", fontWeight: 500 }}>
+                      Decision
+                      <select
+                        value={reviewDecisionChoice}
+                        onChange={(e) => setReviewDecisionChoice(e.target.value)}
+                        style={{ padding: "7px 10px", borderRadius: "6px", border: "1px solid var(--border-hairline)", fontSize: "13px" }}
+                      >
+                        <option value="CLEARED_FOR_HANDOFF">Cleared for Payment Handoff</option>
+                        <option value="HELD_FOR_REVIEW">Hold / Needs Vendor Clarification</option>
+                        <option value="REJECTED">Reject Invoice</option>
+                      </select>
+                    </label>
+
+                    <label style={{ display: "grid", gap: "4px", fontSize: "12px", fontWeight: 500 }}>
+                      Review Notes {(reviewDecisionChoice === "HELD_FOR_REVIEW" || reviewDecisionChoice === "REJECTED") ? "(Required)" : "(Optional)"}
+                      <textarea
+                        rows={3}
+                        value={reviewNotes}
+                        onChange={(e) => setReviewNotes(e.target.value)}
+                        placeholder="Document reason for hold, rejection, or handoff..."
+                        style={{ padding: "7px 10px", borderRadius: "6px", border: "1px solid var(--border-hairline)", fontSize: "13px", resize: "vertical" }}
+                      />
+                    </label>
+
+                    {reviewMessage && (
+                      <div style={{ fontSize: "12px", color: "var(--status-clear-fg)", fontWeight: 500 }}>{reviewMessage}</div>
+                    )}
+                    {reviewError && (
+                      <div style={{ fontSize: "12px", color: "var(--status-failed-fg)", fontWeight: 500 }}>{reviewError}</div>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={submittingReview}
+                      style={{
+                        backgroundColor: "var(--accent-primary)",
+                        color: "#FFFFFF",
+                        border: "none",
+                        borderRadius: "6px",
+                        padding: "8px 14px",
+                        fontSize: "13px",
+                        fontWeight: 600,
+                        cursor: submittingReview ? "not-allowed" : "pointer",
+                      }}
+                    >
+                      {submittingReview ? "Recording..." : "Record Review Decision"}
+                    </button>
+
+                    {reviewHistory.length > 0 && (
+                      <div style={{ marginTop: "6px", borderTop: "1px solid var(--border-hairline)", paddingTop: "8px", display: "grid", gap: "6px" }}>
+                        <div style={{ fontSize: "12px", fontWeight: 600 }}>Recorded Decisions ({reviewHistory.length})</div>
+                        {reviewHistory.map((rd, i) => (
+                          <div key={rd.id ?? i} className="mono-num" style={{ fontSize: "11px", color: "var(--text-secondary)" }}>
+                            {formatReviewStatus(rd.decision)} — by {rd.reviewerName}
+                            {rd.notes ? ` — "${rd.notes}"` : ""}
+                            {rd.decidedAt ? ` (${rd.decidedAt})` : ""}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </form>
+                </div>
+
+                {/* Right Column: Editable Extracted Fields & Line Items */}
+                <form
+                  onSubmit={handleSaveCorrections}
+                  style={{
+                    backgroundColor: "var(--bg-surface)",
+                    border: "1px solid var(--border-hairline)",
+                    borderRadius: "8px",
+                    padding: "14px",
+                    display: "grid",
+                    gap: "12px",
+                  }}
+                >
+                  <div style={{ fontWeight: 600, fontSize: "14px" }}>
+                    Extracted Fields &amp; Line Items (Backend Re-Validated)
+                  </div>
+
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
+                    <label style={{ display: "grid", gap: "4px", fontSize: "12px" }}>
+                      Vendor Name
+                      <input
+                        type="text"
+                        value={editForm.vendorName}
+                        onChange={(e) => setEditForm({ ...editForm, vendorName: e.target.value })}
+                        style={{ padding: "6px 8px", borderRadius: "6px", border: "1px solid var(--border-hairline)", fontSize: "13px" }}
+                      />
+                    </label>
+                    <label style={{ display: "grid", gap: "4px", fontSize: "12px" }}>
+                      Invoice Number
+                      <input
+                        type="text"
+                        value={editForm.invoiceNumber}
+                        onChange={(e) => setEditForm({ ...editForm, invoiceNumber: e.target.value })}
+                        style={{ padding: "6px 8px", borderRadius: "6px", border: "1px solid var(--border-hairline)", fontSize: "13px" }}
+                      />
+                    </label>
+                    <label style={{ display: "grid", gap: "4px", fontSize: "12px" }}>
+                      Invoice Date
+                      <input
+                        type="date"
+                        value={editForm.invoiceDate}
+                        onChange={(e) => setEditForm({ ...editForm, invoiceDate: e.target.value })}
+                        style={{ padding: "6px 8px", borderRadius: "6px", border: "1px solid var(--border-hairline)", fontSize: "13px" }}
+                      />
+                    </label>
+                    <label style={{ display: "grid", gap: "4px", fontSize: "12px" }}>
+                      Due Date
+                      <input
+                        type="date"
+                        value={editForm.dueDate}
+                        onChange={(e) => setEditForm({ ...editForm, dueDate: e.target.value })}
+                        style={{ padding: "6px 8px", borderRadius: "6px", border: "1px solid var(--border-hairline)", fontSize: "13px" }}
+                      />
+                    </label>
+                    <label style={{ display: "grid", gap: "4px", fontSize: "12px" }}>
+                      Currency
+                      <input
+                        type="text"
+                        value={editForm.currency}
+                        onChange={(e) => setEditForm({ ...editForm, currency: e.target.value })}
+                        placeholder="INR or USD"
+                        style={{ padding: "6px 8px", borderRadius: "6px", border: "1px solid var(--border-hairline)", fontSize: "13px" }}
+                      />
+                    </label>
+                    <label style={{ display: "grid", gap: "4px", fontSize: "12px" }}>
+                      PO Number
+                      <input
+                        type="text"
+                        value={editForm.poNumber}
+                        onChange={(e) => setEditForm({ ...editForm, poNumber: e.target.value })}
+                        style={{ padding: "6px 8px", borderRadius: "6px", border: "1px solid var(--border-hairline)", fontSize: "13px" }}
+                      />
+                    </label>
+                    <label style={{ display: "grid", gap: "4px", fontSize: "12px" }}>
+                      Subtotal
+                      <input
+                        type="text"
+                        value={editForm.subtotal}
+                        onChange={(e) => setEditForm({ ...editForm, subtotal: e.target.value })}
+                        style={{ padding: "6px 8px", borderRadius: "6px", border: "1px solid var(--border-hairline)", fontSize: "13px" }}
+                      />
+                    </label>
+                    <label style={{ display: "grid", gap: "4px", fontSize: "12px" }}>
+                      Tax Amount
+                      <input
+                        type="text"
+                        value={editForm.taxAmount}
+                        onChange={(e) => setEditForm({ ...editForm, taxAmount: e.target.value })}
+                        style={{ padding: "6px 8px", borderRadius: "6px", border: "1px solid var(--border-hairline)", fontSize: "13px" }}
+                      />
+                    </label>
+                    <label style={{ display: "grid", gap: "4px", fontSize: "12px" }}>
+                      Discount Amount
+                      <input
+                        type="text"
+                        value={editForm.discountAmount}
+                        onChange={(e) => setEditForm({ ...editForm, discountAmount: e.target.value })}
+                        style={{ padding: "6px 8px", borderRadius: "6px", border: "1px solid var(--border-hairline)", fontSize: "13px" }}
+                      />
+                    </label>
+                    <label style={{ display: "grid", gap: "4px", fontSize: "12px" }}>
+                      Total Amount
+                      <input
+                        type="text"
+                        value={editForm.totalAmount}
+                        onChange={(e) => setEditForm({ ...editForm, totalAmount: e.target.value })}
+                        style={{ padding: "6px 8px", borderRadius: "6px", border: "1px solid var(--border-hairline)", fontSize: "13px" }}
+                      />
+                    </label>
+                  </div>
+
+                  {/* Line Items Editor */}
+                  <div style={{ display: "grid", gap: "8px" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <span style={{ fontSize: "12px", fontWeight: 600 }}>Line Items ({editForm.lineItems.length})</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditForm({
+                            ...editForm,
+                            lineItems: [
+                              ...editForm.lineItems,
+                              {
+                                lineNumber: editForm.lineItems.length + 1,
+                                description: "",
+                                quantity: "",
+                                unitPrice: "",
+                                lineAmount: "",
+                              },
+                            ],
+                          })
+                        }
+                        style={{
+                          backgroundColor: "var(--bg-subtle)",
+                          border: "1px solid var(--border-hairline)",
+                          borderRadius: "6px",
+                          padding: "4px 8px",
+                          fontSize: "12px",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: "4px",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <Plus size={12} />
+                        <span>Add Line</span>
+                      </button>
+                    </div>
+
+                    <div style={{ maxHeight: "260px", overflowY: "auto", display: "grid", gap: "6px" }}>
+                      {editForm.lineItems.map((li, idx) => (
                         <div
-                          key={issue.id ?? idx}
+                          key={idx}
                           style={{
-                            backgroundColor: "var(--bg-subtle)",
-                            border: "1px solid var(--border-hairline)",
-                            borderRadius: "6px",
-                            padding: "10px 12px",
-                            fontSize: "13px",
+                            display: "grid",
+                            gridTemplateColumns: "2fr 1fr 1fr 1fr auto",
+                            gap: "6px",
+                            alignItems: "center",
                           }}
                         >
-                          <div style={{ fontWeight: 600 }}>
-                            [{issue.severity || "WARNING"}] {issue.ruleCode} {issue.fieldName ? `(${issue.fieldName})` : ""}
-                          </div>
-                          <div style={{ marginTop: "4px" }}>What was found: {issue.whatWasFound}</div>
-                          <div style={{ marginTop: "2px", color: "var(--text-secondary)" }}>
-                            Why it matters: {issue.whyItMatters}
-                          </div>
+                          <input
+                            type="text"
+                            value={li.description}
+                            placeholder={`Line ${idx + 1} description`}
+                            onChange={(e) => {
+                              const next = [...editForm.lineItems];
+                              next[idx] = { ...next[idx], description: e.target.value };
+                              setEditForm({ ...editForm, lineItems: next });
+                            }}
+                            style={{ padding: "5px 7px", borderRadius: "5px", border: "1px solid var(--border-hairline)", fontSize: "12px" }}
+                          />
+                          <input
+                            type="text"
+                            value={li.quantity}
+                            placeholder="Qty"
+                            onChange={(e) => {
+                              const next = [...editForm.lineItems];
+                              next[idx] = { ...next[idx], quantity: e.target.value };
+                              setEditForm({ ...editForm, lineItems: next });
+                            }}
+                            style={{ padding: "5px 7px", borderRadius: "5px", border: "1px solid var(--border-hairline)", fontSize: "12px" }}
+                          />
+                          <input
+                            type="text"
+                            value={li.unitPrice}
+                            placeholder="Unit Price"
+                            onChange={(e) => {
+                              const next = [...editForm.lineItems];
+                              next[idx] = { ...next[idx], unitPrice: e.target.value };
+                              setEditForm({ ...editForm, lineItems: next });
+                            }}
+                            style={{ padding: "5px 7px", borderRadius: "5px", border: "1px solid var(--border-hairline)", fontSize: "12px" }}
+                          />
+                          <input
+                            type="text"
+                            value={li.lineAmount}
+                            placeholder="Amount"
+                            onChange={(e) => {
+                              const next = [...editForm.lineItems];
+                              next[idx] = { ...next[idx], lineAmount: e.target.value };
+                              setEditForm({ ...editForm, lineItems: next });
+                            }}
+                            style={{ padding: "5px 7px", borderRadius: "5px", border: "1px solid var(--border-hairline)", fontSize: "12px" }}
+                          />
+                          <button
+                            type="button"
+                            aria-label={`Remove line ${idx + 1}`}
+                            onClick={() => {
+                              const next = editForm.lineItems.filter((_, i) => i !== idx);
+                              setEditForm({ ...editForm, lineItems: next });
+                            }}
+                            style={{
+                              backgroundColor: "transparent",
+                              border: "1px solid var(--border-hairline)",
+                              borderRadius: "5px",
+                              padding: "5px",
+                              cursor: "pointer",
+                            }}
+                          >
+                            <Trash2 size={12} />
+                          </button>
                         </div>
                       ))}
                     </div>
+                  </div>
+
+                  {editSaveMessage && (
+                    <div style={{ fontSize: "12px", color: "var(--status-clear-fg)", fontWeight: 500 }}>{editSaveMessage}</div>
                   )}
-                </div>
+                  {editSaveError && (
+                    <div style={{ fontSize: "12px", color: "var(--status-failed-fg)", fontWeight: 500 }}>{editSaveError}</div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={savingEdits}
+                    style={{
+                      backgroundColor: "var(--accent-primary)",
+                      color: "#FFFFFF",
+                      border: "none",
+                      borderRadius: "6px",
+                      padding: "8px 14px",
+                      fontSize: "13px",
+                      fontWeight: 600,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: "6px",
+                      cursor: savingEdits ? "not-allowed" : "pointer",
+                    }}
+                  >
+                    <Save size={14} />
+                    <span>{savingEdits ? "Saving & Re-Validating..." : "Save & Re-Validate"}</span>
+                  </button>
+                </form>
               </div>
             )}
           </section>
