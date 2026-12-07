@@ -1,4 +1,4 @@
-package com.smartdocs.invoice.controller;
+﻿package com.smartdocs.invoice.controller;
 
 import com.smartdocs.invoice.dto.BatchStatusResponseDto;
 import com.smartdocs.invoice.dto.FileUploadResultDto;
@@ -18,7 +18,7 @@ import java.util.Map;
 
 @RestController
 @RequestMapping("/api/invoices")
-@CrossOrigin(origins = "http://localhost:5173")
+@CrossOrigin(origins = "${app.cors.allowed-origins}")
 public class InvoiceController {
 
     private final InvoiceUploadService uploadService;

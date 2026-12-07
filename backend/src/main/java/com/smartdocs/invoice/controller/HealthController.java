@@ -1,4 +1,4 @@
-package com.smartdocs.invoice.controller;
+﻿package com.smartdocs.invoice.controller;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -17,7 +17,7 @@ import java.util.Map;
 
 @RestController
 @RequestMapping("/api")
-@CrossOrigin(origins = "http://localhost:5173")
+@CrossOrigin(origins = "${app.cors.allowed-origins}")
 public class HealthController {
 
     private final DataSource dataSource;
