@@ -14,7 +14,9 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
+import java.time.format.SignStyle;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -345,16 +347,25 @@ public class StructuredInvoiceExtractionService {
 
         String clean = rawText.replaceAll("(?m)^=== \\[Page .*?\\] ===\\s*", "").trim();
 
-        // Vendor
-        String vendor = matchFirstGroup(clean, "(?im)^(?:Vendor|Supplier|From|Billed By)\\s*[:\\-]\\s*(.+)$");
+        // Vendor (supports common labels + clean top-line fallback, avoiding garbled OCR noise)
+        String vendor = matchFirstGroup(clean, "(?im)^(?:Vendor(?:\\s*Name)?|Supplier(?:\\s*Name)?|From|Billed\\s*By|Merchant)\\s*[:\\-]\\s*(.+)$");
+        if (!isLikelyCleanVendor(vendor)) {
+            vendor = null;
+        }
         if (vendor == null) {
             for (String line : clean.split("\\r?\\n")) {
                 String t = line.trim();
+                String upper = t.toUpperCase(Locale.ROOT);
                 if (!t.isEmpty()
-                        && !t.toUpperCase(Locale.ROOT).startsWith("INVOICE")
-                        && !t.toUpperCase(Locale.ROOT).startsWith("TAX INVOICE")
-                        && !t.toUpperCase(Locale.ROOT).startsWith("PAGE ")
-                        && !t.contains(":")) {
+                        && !upper.startsWith("INVOICE")
+                        && !upper.startsWith("TAX INVOICE")
+                        && !upper.startsWith("BILL ")
+                        && !upper.equals("BILL")
+                        && !upper.startsWith("PAGE ")
+                        && !upper.startsWith("BILL TO")
+                        && !upper.startsWith("SHIP TO")
+                        && !t.contains(":")
+                        && isLikelyCleanVendor(t)) {
                     vendor = t;
                     break;
                 }
@@ -362,10 +373,13 @@ public class StructuredInvoiceExtractionService {
         }
         r.setVendorName(truncate(vendor, 255));
 
-        // Invoice number + conflict check
-        List invNums = matchAllGroups(clean, "(?im)(?:Invoice\\s*(?:No|Number|#)|INV\\s*#)\\s*[:\\-]?\\s*([A-Z0-9][A-Z0-9\\-/]{1,50})");
+        // Invoice / Bill number + conflict check
+        List invNums = matchAllGroups(
+                clean,
+                "(?im)(?:Invoice\\s*(?:No\\.?|Number|ID|#)|Bill\\s*(?:No\\.?|Number|ID|#)|Inv\\s*(?:No\\.?|ID|#)|Document\\s*(?:No\\.?|Number|#))\\s*[:\\-]?\\s*([A-Z0-9][A-Z0-9\\-_/]{1,50})"
+        );
         if (invNums.isEmpty()) {
-            String standaloneInv = matchFirstGroup(clean, "(?m)\\b(INV-[A-Z0-9\\-]+)\\b");
+            String standaloneInv = matchFirstGroup(clean, "(?m)\\b((?:INV|BILL)-[A-Z0-9\\-_]{2,40})\\b");
             if (standaloneInv != null) invNums.add(standaloneInv);
         }
         if (!invNums.isEmpty()) {
@@ -376,22 +390,23 @@ public class StructuredInvoiceExtractionService {
             }
         }
 
-        // Dates
-        String invDateStr = matchFirstGroup(clean, "(?im)(?:Invoice\\s*Date|Dated|Date)\\s*[:\\-]\\s*([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{1,2}[/\\-][0-9]{1,2}[/\\-][0-9]{2,4})");
+        // Dates (supports numeric and month-name formats + common label variants)
+        String dateTokenRegex = "([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{1,2}[/\\-][0-9]{1,2}[/\\-][0-9]{2,4}|[A-Za-z]{3,9}\\.?\\s+[0-9]{1,2},?\\s+[0-9]{4}|[0-9]{1,2}\\s+[A-Za-z]{3,9}\\.?\\s+[0-9]{4})";
+        String invDateStr = matchFirstGroup(clean, "(?im)(?:Invoice\\s*Date|Bill\\s*Date|Issue\\s*Date|Dated|Date)\\s*[:\\-]?\\s*" + dateTokenRegex);
         r.setInvoiceDate(parseFlexibleDate(invDateStr));
 
-        String dueDateStr = matchFirstGroup(clean, "(?im)(?:Due\\s*Date|Payment\\s*Due)\\s*[:\\-]\\s*([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{1,2}[/\\-][0-9]{1,2}[/\\-][0-9]{2,4})");
+        String dueDateStr = matchFirstGroup(clean, "(?im)(?:Due\\s*Date|Payment\\s*Due|Due\\s*On|Pay\\s*By)\\s*[:\\-]?\\s*" + dateTokenRegex);
         r.setDueDate(parseFlexibleDate(dueDateStr));
 
         // Currency + conflict check
         Set detectedCurrencies = new LinkedHashSet();
-        if (clean.contains("₹") || Pattern.compile("\\bINR\\b", Pattern.CASE_INSENSITIVE).matcher(clean).find()) {
+        if (clean.contains("₹") || clean.contains("â‚¹") || Pattern.compile("\\bINR\\b", Pattern.CASE_INSENSITIVE).matcher(clean).find()) {
             detectedCurrencies.add("INR");
         }
         if (clean.contains("$") || Pattern.compile("\\bUSD\\b", Pattern.CASE_INSENSITIVE).matcher(clean).find()) {
             detectedCurrencies.add("USD");
         }
-        if (clean.contains("€") || Pattern.compile("\\bEUR\\b", Pattern.CASE_INSENSITIVE).matcher(clean).find()) {
+        if (clean.contains("€") || clean.contains("â‚¬") || Pattern.compile("\\bEUR\\b", Pattern.CASE_INSENSITIVE).matcher(clean).find()) {
             detectedCurrencies.add("EUR");
         }
         if (!detectedCurrencies.isEmpty()) {
@@ -402,20 +417,28 @@ public class StructuredInvoiceExtractionService {
         }
 
         // PO Number
-        String po = matchFirstGroup(clean, "(?im)(?:PO\\s*(?:No|Number|#)|Purchase\\s*Order)\\s*[:\\-]?\\s*([A-Z0-9\\-/]+)");
+        String po = matchFirstGroup(clean, "(?im)(?:PO\\s*(?:No\\.?|Number|ID|#)|Purchase\\s*Order(?:\\s*(?:No\\.?|Number|#))?)\\s*[:\\-]?\\s*([A-Z0-9\\-_/]+)");
         r.setPoNumber(truncate(po, 100));
 
         // Bill To / Ship To
-        r.setBillTo(matchFirstGroup(clean, "(?im)Bill\\s*To\\s*[:\\-]\\s*(.+)"));
-        r.setShipTo(matchFirstGroup(clean, "(?im)Ship\\s*To\\s*[:\\-]\\s*(.+)"));
+        r.setBillTo(truncate(matchFirstGroup(clean, "(?im)Bill\\s*To\\s*[:\\-]?\\s*(.+)"), 500));
+        r.setShipTo(truncate(matchFirstGroup(clean, "(?im)Ship\\s*To\\s*[:\\-]?\\s*(.+)"), 500));
 
         // Amounts
-        r.setSubtotal(extractLabeledAmount(clean, "(?im)(?:Sub\\s*total|Subtotal)\\s*[:\\-]?\\s*(?:USD|INR|EUR|\\$|₹|€)?\\s*([0-9,]+(?:\\.[0-9]{1,2})?)"));
-        r.setTaxAmount(extractLabeledAmount(clean, "(?im)(?:Tax\\s*Amount|GST|VAT|Sales\\s*Tax|Tax)\\s*(?:\\([0-9.]+%\\))?\\s*[:\\-]?\\s*(?:USD|INR|EUR|\\$|₹|€)?\\s*([0-9,]+(?:\\.[0-9]{1,2})?)"));
-        r.setTaxRate(extractLabeledAmount(clean, "(?im)(?:Tax\\s*Rate|GST|VAT|Tax)\\s*\\(?([0-9]+(?:\\.[0-9]{1,3})?)\\s*%\\)?"));
-        r.setDiscountAmount(extractLabeledAmount(clean, "(?im)(?:Discount)\\s*[:\\-]?\\s*-?\\s*(?:USD|INR|EUR|\\$|₹|€)?\\s*([0-9,]+(?:\\.[0-9]{1,2})?)"));
+        r.setSubtotal(extractLabeledAmount(clean, "(?im)(?:Sub\\s*total|Subtotal|Net\\s*Amount|Taxable\\s*Amount)\\s*[:\\-]?\\s*(?:USD|INR|EUR|\\$|₹|€|â‚¹|â‚¬)?\\s*([0-9,]+(?:\\.[0-9]{1,2})?)"));
+        BigDecimal taxAmt = extractLabeledAmount(clean, "(?im)(?:Tax\\s*Amount|Total\\s*Tax|GST|VAT|IGST|Sales\\s*Tax|Tax)\\s*(?:\\([0-9.]+%\\))?\\s*[:\\-]?\\s*(?:USD|INR|EUR|\\$|₹|€|â‚¹|â‚¬)?\\s*([0-9,]+(?:\\.[0-9]{1,2})?)");
+        if (taxAmt == null) {
+            BigDecimal cgst = extractLabeledAmount(clean, "(?im)\\bCGST\\b\\s*(?:\\([0-9.]+%\\))?\\s*[:\\-]?\\s*(?:USD|INR|EUR|\\$|₹|€|â‚¹|â‚¬)?\\s*([0-9,]+(?:\\.[0-9]{1,2})?)");
+            BigDecimal sgst = extractLabeledAmount(clean, "(?im)\\bSGST\\b\\s*(?:\\([0-9.]+%\\))?\\s*[:\\-]?\\s*(?:USD|INR|EUR|\\$|₹|€|â‚¹|â‚¬)?\\s*([0-9,]+(?:\\.[0-9]{1,2})?)");
+            if (cgst != null || sgst != null) {
+                taxAmt = (cgst != null ? cgst : BigDecimal.ZERO).add(sgst != null ? sgst : BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP);
+            }
+        }
+        r.setTaxAmount(taxAmt);
+        r.setTaxRate(extractLabeledAmount(clean, "(?im)(?:Tax\\s*Rate|GST|VAT|IGST|Tax)\\s*\\(?([0-9]+(?:\\.[0-9]{1,3})?)\\s*%\\)?"));
+        r.setDiscountAmount(extractLabeledAmount(clean, "(?im)(?:Discount)\\s*[:\\-]?\\s*-?\\s*(?:USD|INR|EUR|\\$|₹|€|â‚¹|â‚¬)?\\s*([0-9,]+(?:\\.[0-9]{1,2})?)"));
 
-        List totals = matchAllAmounts(clean, "(?im)^(?:Grand\\s*Total|Total\\s*Due|Amount\\s*Due|Balance\\s*Due|Total)\\s*[:\\-]\\s*(?:USD|INR|EUR|\\$|₹|€)?\\s*(-?[0-9,]+(?:\\.[0-9]{1,2})?)");
+        List totals = matchAllAmounts(clean, "(?im)^(?:Grand\\s*Total|Total\\s*Amount|Total\\s*Due|Amount\\s*Due|Balance\\s*Due|Net\\s*Payable|Total)\\s*[:\\-]?\\s*(?:USD|INR|EUR|\\$|₹|€|â‚¹|â‚¬)?\\s*(-?[0-9,]+(?:\\.[0-9]{1,2})?)");
         if (!totals.isEmpty()) {
             BigDecimal chosenTotal = (BigDecimal) totals.get(totals.size() - 1);
             r.setTotalAmount(chosenTotal);
@@ -425,9 +448,9 @@ public class StructuredInvoiceExtractionService {
             }
         }
 
-        // Line items: patterns like "1. Description | Qty: 2 | Unit: 50.00 | Amount: 100.00" or "Item: Desc | 2 x 50.00 = 100.00"
+        // Line items
         Pattern linePattern = Pattern.compile(
-                "(?im)^(?:\\d+[\\.)]\\s*|Item\\s*[:\\-]\\s*)?([A-Za-z][A-Za-z0-9 &\\-/(),]{2,120}?)\\s*(?:\\||\\s{2,}|-)\\s*(?:Qty\\s*[:\\-]?\\s*)?([0-9]+(?:\\.[0-9]+)?)\\s*(?:x|\\*|@|\\||\\s{2,})\\s*(?:Unit(?:\\s*Price)?\\s*[:\\-]?\\s*)?(?:USD|INR|EUR|\\$|₹|€)?\\s*([0-9,]+(?:\\.[0-9]{1,4})?)\\s*(?:=|\\||\\s{2,})\\s*(?:Amount\\s*[:\\-]?\\s*)?(?:USD|INR|EUR|\\$|₹|€)?\\s*([0-9,]+(?:\\.[0-9]{1,2})?)\\s*$"
+                "(?im)^(?:\\d+[\\.)]\\s*|Item\\s*[:\\-]\\s*)?([A-Za-z][A-Za-z0-9 &\\-/(),]{2,120}?)\\s*(?:\\||\\s{2,}|-)\\s*(?:Qty\\s*[:\\-]?\\s*)?([0-9]+(?:\\.[0-9]+)?)\\s*(?:x|\\*|@|\\||\\s{2,})\\s*(?:Unit(?:\\s*Price)?\\s*[:\\-]?\\s*)?(?:USD|INR|EUR|\\$|₹|€|â‚¹|â‚¬)?\\s*([0-9,]+(?:\\.[0-9]{1,4})?)\\s*(?:=|\\||\\s{2,})\\s*(?:Amount\\s*[:\\-]?\\s*)?(?:USD|INR|EUR|\\$|₹|€|â‚¹|â‚¬)?\\s*([0-9,]+(?:\\.[0-9]{1,2})?)\\s*$"
         );
         Matcher lm = linePattern.matcher(clean);
         int lineNum = 1;
@@ -449,6 +472,21 @@ public class StructuredInvoiceExtractionService {
         return r;
     }
 
+    private boolean isLikelyCleanVendor(String candidate) {
+        if (candidate == null) return false;
+        String t = candidate.trim();
+        if (t.length() < 2 || t.length() > 120) return false;
+        int letters = 0;
+        int digits = 0;
+        int weird = 0;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (Character.isLetter(c)) letters++;
+            else if (Character.isDigit(c)) digits++;
+            else if (!Character.isWhitespace(c) && "&.,-/()".indexOf(c) < 0) weird++;
+        }
+        return letters >= 2 && weird <= 2 && letters >= digits;
+    }
     private void enrichMissingAndAmbiguityMetadata(StructuredExtractionResult r, String rawText) {
         List missing = new ArrayList();
         if (isBlank(r.getVendorName())) missing.add("vendor_name");
@@ -514,13 +552,37 @@ public class StructuredInvoiceExtractionService {
 
     private LocalDate parseFlexibleDate(String raw) {
         if (raw == null || raw.isBlank()) return null;
-        String trimmed = raw.trim();
+        String trimmed = raw.trim().replaceAll("(?i)\\b([A-Za-z]{3,9})\\.", "$1");
+        DateTimeFormatter monthDayYear = new DateTimeFormatterBuilder()
+                .parseCaseInsensitive()
+                .appendPattern("MMM")
+                .optionalStart().appendPattern("MMMM").optionalEnd()
+                .appendLiteral(' ')
+                .appendValue(java.time.temporal.ChronoField.DAY_OF_MONTH, 1, 2, SignStyle.NOT_NEGATIVE)
+                .optionalStart().appendLiteral(',').optionalEnd()
+                .appendLiteral(' ')
+                .appendValue(java.time.temporal.ChronoField.YEAR, 4)
+                .toFormatter(Locale.ENGLISH);
+        DateTimeFormatter dayMonthYear = new DateTimeFormatterBuilder()
+                .parseCaseInsensitive()
+                .appendValue(java.time.temporal.ChronoField.DAY_OF_MONTH, 1, 2, SignStyle.NOT_NEGATIVE)
+                .appendLiteral(' ')
+                .appendPattern("MMM")
+                .optionalStart().appendPattern("MMMM").optionalEnd()
+                .appendLiteral(' ')
+                .appendValue(java.time.temporal.ChronoField.YEAR, 4)
+                .toFormatter(Locale.ENGLISH);
         List formatters = List.of(
                 DateTimeFormatter.ISO_LOCAL_DATE,
                 DateTimeFormatter.ofPattern("dd/MM/yyyy"),
                 DateTimeFormatter.ofPattern("MM/dd/yyyy"),
                 DateTimeFormatter.ofPattern("dd-MM-yyyy"),
-                DateTimeFormatter.ofPattern("MM-dd-yyyy")
+                DateTimeFormatter.ofPattern("MM-dd-yyyy"),
+                DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.ENGLISH),
+                DateTimeFormatter.ofPattern("MMMM d, yyyy", Locale.ENGLISH),
+                DateTimeFormatter.ofPattern("dd MMM yyyy", Locale.ENGLISH),
+                monthDayYear,
+                dayMonthYear
         );
         for (Object fmtObj : formatters) {
             DateTimeFormatter fmt = (DateTimeFormatter) fmtObj;
@@ -531,7 +593,6 @@ public class StructuredInvoiceExtractionService {
         }
         return null;
     }
-
     private String normalizeCurrency(String raw) {
         if (raw == null) return null;
         String u = raw.trim().toUpperCase(Locale.ROOT);
