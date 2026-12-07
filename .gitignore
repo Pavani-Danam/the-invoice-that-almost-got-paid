@@ -54,3 +54,5 @@ backend/src/main/resources/application-local.properties
 # Private uploaded invoice files
 backend/uploads/
 
+
+backend/schema_only.sql
