@@ -171,7 +171,21 @@ public class DocumentTextExtractionService {
             if (img == null || img.getWidth() <= 0 || img.getHeight() <= 0) {
                 return ExtractionOutcome.fail("Image file is corrupted or unreadable.");
             }
-            String ocrText = normalizeWhitespace(runTesseractOcr(imagePath));
+            Path ocrTarget = prepareImageForOcr(img, imagePath);
+            String ocrText;
+            try {
+                ocrText = normalizeWhitespace(runTesseractOcrWithPsm(ocrTarget, "6"));
+                if (!hasUsableText(ocrText, 8)) {
+                    String psm4 = normalizeWhitespace(runTesseractOcrWithPsm(ocrTarget, "4"));
+                    if (scoreReadableText(psm4) > scoreReadableText(ocrText)) {
+                        ocrText = psm4;
+                    }
+                }
+            } finally {
+                if (!ocrTarget.equals(imagePath)) {
+                    Files.deleteIfExists(ocrTarget);
+                }
+            }
             if (!hasUsableText(ocrText, 3)) {
                 return ExtractionOutcome.fail("No readable text could be detected in the uploaded image via OCR.");
             }
@@ -186,7 +200,47 @@ public class DocumentTextExtractionService {
         }
     }
 
+    private Path prepareImageForOcr(BufferedImage src, Path originalPath) {
+        try {
+            int w = src.getWidth();
+            int h = src.getHeight();
+            int scale = (w < 1200 || h < 1200) ? 2 : 1;
+            int outW = Math.min(w * scale, 3600);
+            int outH = Math.min(h * scale, 3600);
+
+            BufferedImage gray = new BufferedImage(outW, outH, BufferedImage.TYPE_BYTE_GRAY);
+            Graphics2D g = gray.createGraphics();
+            g.setColor(Color.WHITE);
+            g.fillRect(0, 0, outW, outH);
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+            g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+            g.drawImage(src, 0, 0, outW, outH, null);
+            g.dispose();
+
+            Path temp = Files.createTempFile("smartdocs-ocr-prep-", ".png");
+            ImageIO.write(gray, "png", temp.toFile());
+            return temp;
+        } catch (Exception ignored) {
+            return originalPath;
+        }
+    }
+
+    private int scoreReadableText(String s) {
+        if (s == null || s.isBlank()) return 0;
+        int score = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isLetterOrDigit(c)) score += 2;
+            else if (Character.isWhitespace(c)) score += 1;
+        }
+        return score;
+    }
+
     private String runTesseractOcr(Path imagePath) throws OcrProcessingException {
+        return runTesseractOcrWithPsm(imagePath, "6");
+    }
+
+    private String runTesseractOcrWithPsm(Path imagePath, String psm) throws OcrProcessingException {
         Path exePath = Paths.get(tesseractExecutable);
         String cmd = Files.exists(exePath) ? exePath.toAbsolutePath().toString() : tesseractExecutable;
 
@@ -197,7 +251,7 @@ public class DocumentTextExtractionService {
         command.add("-l");
         command.add(ocrLanguage);
         command.add("--psm");
-        command.add("6");
+        command.add(psm);
 
         ProcessBuilder pb = new ProcessBuilder(command);
         pb.redirectErrorStream(true);
