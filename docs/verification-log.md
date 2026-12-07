@@ -132,3 +132,9 @@
 - Added `POST /api/invoices/{id}/review` for recording reviewer decisions (`CLEARED_FOR_HANDOFF`, `HELD_FOR_REVIEW`, `REJECTED`), requiring a non-empty reviewer name and notes on hold/reject, while keeping `paymentStatus` fixed as `EXTERNAL_NOT_CONNECTED` and never executing payments.
 - Upgraded `frontend/src/App.jsx` detail workbench to display extracted fields, missing/uncertain notes, line items (with add/remove line support), validation findings, field editing/re-validation, and human-review decision recording without losing unsaved edits on error.
 - Verified backend compilation (`mvn test-compile` -> `BUILD SUCCESS`), frontend build (`npm run build`), `GET /api/invoices/141/extracted` (`HTTP 200`), invalid field/reviewer inputs (`HTTP 400`), and `POST /api/invoices/141/review` (`HTTP 200`, `reviewStatus: HELD_FOR_REVIEW`, `paymentStatus: EXTERNAL_NOT_CONNECTED`).
+## Step 11 Completion (2026-12-07)
+- Backend tests: 10/10 passed (mvn test).
+- Frontend production build: passed (npm run build).
+- Batch & edge-case checks (Batch #153): 225 files settled with 222 COMPLETED and 3 FAILED (0-byte file, corrupt PDF, unsupported .txt), SHA-256 duplicate flag verified, and arithmetic mismatch routed to NEEDS_HUMAN_REVIEW.
+- README.md populated.
+
