@@ -855,11 +855,11 @@ export default function App() {
 
           <div style={{ display: "inline-flex", alignItems: "center", gap: "8px", fontWeight: 600, fontSize: "16px" }}>
             <FolderUp size={20} color="#1E3A5F" />
-            <span>Bulk Invoice Upload (Select 1 to 300 Files in One Action)</span>
+            <span>Invoice Upload</span>
           </div>
 
           <p style={{ margin: "6px auto 14px", maxWidth: "680px", fontSize: "13px", color: "var(--text-secondary)" }}>
-            Drag &amp; drop PDF, PNG, JPG, or JPEG files (max 10 MB each) or pick up to 300 files at once. Large batches upload in steady chunks of {UPLOAD_CHUNK_SIZE} files so the desk stays responsive.
+            Drag &amp; drop or select PDF, PNG, JPG, or JPEG files (max 10 MB each) for verification and human review.
           </p>
 
           <button
