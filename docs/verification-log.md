@@ -138,3 +138,19 @@
 - Batch & edge-case checks (Batch #153): 225 files settled with 222 COMPLETED and 3 FAILED (0-byte file, corrupt PDF, unsupported .txt), SHA-256 duplicate flag verified, and arithmetic mismatch routed to NEEDS_HUMAN_REVIEW.
 - README.md populated.
 
+
+## Step 17 — Bulk-Upload Performance and Recovery Verification (2026-12-07)
+
+### Test Setup & Scope
+- **Automated backend integration tests:** `BulkUploadPerformanceRecoveryTest` (`SpringBootTest` + `MockMvc` + MySQL `smartdocs_invoices` + isolated temp upload folder) using fictional digital PDFs and a simulated corrupt PDF file; tested small (`11` files), medium (`60` files in chunks of `25`), and large (`240` files in chunks of `25`) batches.
+- **Code & UI inspection:** Reviewed `BatchUploadController.java`, `InvoiceUploadService.java`, `InvoiceController.java`, `application.properties`, and `frontend/src/App.jsx` (`MAX_BATCH_FILES = 300`, `UPLOAD_CHUNK_SIZE = 25`, `4`-thread worker pool, `if (isUploading) return` duplicate-submission guard, per-file `POST /api/invoices/{id}/retry`, and `GET /api/batches/{id}` + `GET /api/invoices` polling/refresh).
+
+### Measured Automated Test Results
+- **Small batch (`11` files: `10` fictional PDFs + `1` corrupt file) + single-invoice retry:** Passed (`2.55 s` measured test duration). Valid files completed independently (`paymentStatus = EXTERNAL_NOT_CONNECTED`), corrupt file isolated as `FAILED`, and retrying the single failed invoice ID brought it to `COMPLETED` without reprocessing sibling files.
+- **Medium batch (`60` fictional PDFs across `25`-file chunks):** Passed (`2.86 s` measured test duration; `60` completed, `0` failed).
+- **Large batch (`240` fictional PDFs across `25`-file chunks):** Passed (`8.66 s` measured test duration; `240` completed, `0` failed, `0` unfinished).
+- **Full `BulkUploadPerformanceRecoveryTest` run:** `Tests run: 3, Failures: 0, Errors: 0, Skipped: 0` (`BUILD SUCCESS` in `36.195 s`, including ~11.6s Spring Boot test context startup).
+
+### Manual & Environment Limitations
+- **Not manually re-exercised in a live browser during this turn:** Multi-file OS file picker selection, mid-upload duplicate click behavior in the DOM, page reload (`F5`) persistence against the live UI ledger, and narrow/mobile viewport responsiveness were inspected via code/previous logs rather than a fresh browser session in this turn.
+- **Workload & environment constraints:** Measured batch times reflect synthetic digital PDFs processed locally with the `4`-thread worker pool and MySQL on this workstation; scanned image OCR via Tesseract, large binary files up to the `10 MB`/file (`300 MB`/chunked request) ceiling, or unmounted/ephemeral container disk storage may take longer or face different resource constraints.
