@@ -825,7 +825,7 @@ export default function App() {
         </section>
 
         <section
-          aria-label="Bulk Invoice Upload"
+          aria-label="Invoice Upload"
           onDragOver={(e) => {
             e.preventDefault();
             setIsDragging(true);
