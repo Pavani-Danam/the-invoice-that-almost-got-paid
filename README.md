@@ -1,35 +1,100 @@
 ﻿# The Invoice That Almost Got Paid
+## Project Submission — Pavani Danam
 
-Full-stack vendor invoice extraction, deterministic validation, and human-review workflow built with a Java 21 / Spring Boot 3.3.5 backend (`invoice-verification-backend`), MySQL, and a React + Vite frontend.
+### 1. The problem, in my words
 
-## System Boundary & Important Disclosures
+A city council’s accounts team handles hundreds of supplier invoices every week, often as PDFs or scanned documents. Manually retyping invoice details into a payment system can lead to data-entry errors and duplicate payments—for example, an invoice being paid twice.
 
-- **Human Review Only:** This application assists human reviewers with invoice extraction and validation checks. It **does not** automatically approve invoices for payment, disburse funds, or execute payments.
-- **No Connected Payment or ERP System:** Payment status is tracked separately from internal review status and reflects that no external ERP, accounting, or payment gateway integration is connected in this build.
-- **Live Demo & Recording Status:** Deployment (Step 12) and the 3-5 minute demo recording (Step 13) have not yet been completed or verified at this stage.
+The council needs a tool that extracts key invoice information, identifies duplicate or questionable entries, and clearly separates invoices that appear complete from those that require human review.
 
-## Architecture Overview
+### 2. Questions I asked—and what I would still ask
 
-- **Backend (`backend/`):** Spring Boot 3.3.5 (Java 21) with Spring Data JPA and MySQL (`upload_batches`, `invoices`, `invoice_line_items`, `validation_issues`, `review_decisions`). Uses Apache PDFBox and Tesseract OCR (`DocumentTextExtractionService`), structured extraction with Gemini API + deterministic rule fallback (`StructuredInvoiceExtractionService`), 10 deterministic validation and duplicate checks (`InvoiceValidationService`), and asynchronous batch worker processing (`InvoiceUploadService`).
-- **Frontend (`frontend/`):** React + Vite single-page review workspace supporting multi-file / chunked batch uploads (`UPLOAD_CHUNK_SIZE = 25`, `MAX_BATCH_FILES = 300`), batch progress polling, filtering, invoice detail inspection, inline field editing with re-validation, and human-review decision recording.
-- **Documentation & Schema:** `docs/product-scope.md` (including assumptions and open questions), `docs/architecture.md`, `docs/design-system.md`, `docs/verification-log.md`, `database/schema.sql`, and `backend/schema_only.sql`.
+**Questions I would ask the council’s accounts team**
 
-## Local Setup on Windows (PowerShell)
+- Which fields are mandatory before an invoice can be approved—for example, vendor name, invoice number, invoice date, currency, total due, or purchase order (PO) number?
+- Should duplicate detection block identical files, flag matching vendor and invoice numbers, or do both? How should credit notes and revised invoices be handled?
+- What rounding tolerance is acceptable when checking line items, subtotals, tax, and the total due?
+- How should blank pages, skewed scans, and unrelated files be labeled and stored?
+- Which review statuses and payment states, such as *Paid* and *Not Paid*, do clerks use before payment handoff?
 
-1. **Prerequisites:** Install **Java 21**, **Apache Maven**, **Node.js (LTS)**, **MySQL 8.0**, and **Tesseract OCR** (if testing image/scanned OCR locally).
-2. **Database:** Create the MySQL database and apply `database\schema.sql` (or `backend\schema_only.sql`).
-3. **Backend Configuration:** Copy `backend\src\main\resources\application-local.properties.example` to `backend\src\main\resources\application-local.properties` (do not commit local secrets) and set your local MySQL credentials and optional Gemini API key via environment variables or local properties.
-4. **Frontend Configuration:** Copy `frontend\.env.example` to `frontend\.env` if overriding `VITE_API_BASE_URL` (defaults to `http://localhost:8080` in local development).
-5. **Run Backend & Frontend:**
-   - Backend (from `backend\`): `mvn spring-boot:run`
-   - Frontend (from `frontend\`): `npm install` then `npm run dev`
+**Questions I would still ask**
 
-## Testing & Verification
+- Which currencies and date formats, such as DD/MM/YYYY or MM/DD/YYYY, are most common among council suppliers?
+- What format or system does the payment team use after a clerk clears an invoice?
 
-- **Backend integration tests (from `backend\`):** `mvn test`
-- **Frontend production build (from `frontend\`):** `npm run build`
-- **Detailed test & verification history:** See `docs\verification-log.md`.
+### 3. Assumptions I made
 
-## AI Tool Disclosure
+- I treated vendor name, invoice number, invoice date, currency, and total due as the core required fields. Invoices with these fields present and readable are marked `NO_ISSUES_DETECTED`; missing or uncertain information is routed to `NEEDS_HUMAN_REVIEW`.
+- Blank pages and unrelated non-invoice documents are marked `INVALID_DOCUMENT`. They remain persisted in the database rather than being silently discarded.
+- Duplicate uploads are blocked with a warning popup. The application also checks file hashes and matching vendor-plus-invoice-number details to help reduce duplicate-payment risk.
+- The ledger formats INR and USD amounts using `₹` and `$`. Missing or unreadable values are shown as a dash (`—`) rather than being guessed.
 
-- AI assistance was used during development to help draft code, structure tests, and organize documentation; all code, tests, configurations, and verification results were reviewed and run locally.
+### 4. What I built
+
+I built **The Invoice That Almost Got Paid**, a web application with a React (Vite) frontend and a Spring Boot backend connected to MySQL.
+
+The application supports batch and chunked file uploads, PDF text extraction, and Tesseract OCR for scanned documents. It then extracts structured invoice fields and applies deterministic validation rules.
+
+The verification ledger allows clerks to filter and inspect invoices, edit extracted fields, record review decisions, and track payment status as *Paid* or *Not Paid*.
+
+Key backend services include:
+
+- `DocumentTextExtractionService` — extracts text from PDFs and uses Tesseract OCR for scanned documents.
+- `StructuredInvoiceExtractionService` — identifies and structures invoice fields.
+- `InvoiceValidationService` — applies validation rules and assigns invoice statuses.
+
+### 5. How to run the application
+
+Run the following commands from the project directory in PowerShell.
+
+**Build check**
+
+```powershell
+cd "C:\Users\DANAM VIJAYALAXMI\Desktop\the-invoice-that-almost-got-paid"
+mvn -f ".\backend\pom.xml" test-compile
+npm --prefix ".\frontend" run build
+```
+
+**Start the backend**
+
+```powershell
+cd "C:\Users\DANAM VIJAYALAXMI\Desktop\the-invoice-that-almost-got-paid"
+mvn -f ".\backend\pom.xml" spring-boot:run
+```
+
+**Start the frontend**  
+Open a separate PowerShell terminal:
+
+```powershell
+cd "C:\Users\DANAM VIJAYALAXMI\Desktop\the-invoice-that-almost-got-paid\frontend"
+npm run dev
+```
+
+### 6. How I checked it works
+
+I tested invoice uploads, field extraction, status display, duplicate warnings, and database persistence using sample PDFs and images. The checks included missing-field and human-review cases, duplicate uploads, and blank or non-invoice files.
+
+I also verified the backend compilation and frontend production build, then pushed the code to the project repository.
+
+- **Repository:** https://github.com/Pavani-Danam/the-invoice-that-almost-got-paid
+- **Commit:** `1535c44`
+
+### 7. How I used AI tools
+
+I used AI tools to help inspect and refine the backend extraction and validation logic, review the React ledger and upload behavior, draft documentation, and troubleshoot build and Git commands.
+
+I reviewed the code changes, ran the build checks, and pushed the final repository myself.
+
+### 8. What I would do next
+
+With more time, I would:
+
+- Add automated unit and integration tests for difficult OCR outputs, arithmetic discrepancies, and duplicate scenarios.
+- Improve image preprocessing to handle skewed, rotated, or low-contrast scans more reliably.
+- Add export support for invoices that have been cleared for payment handoff.
+
+### 9. Demo
+
+**Demo video (3–5 minutes):** https://drive.google.com/file/d/1RjKiJ3CruHF0HQuB0Res2ajMZF3pH1ex/view?usp=drivesdk
+
+
