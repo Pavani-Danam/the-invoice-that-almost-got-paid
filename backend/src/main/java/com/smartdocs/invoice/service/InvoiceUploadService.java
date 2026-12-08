@@ -46,6 +46,7 @@ public class InvoiceUploadService {
             "image/jpeg",
             "image/jpg"
     );
+    private static final Object DUPLICATE_CHECK_LOCK = new Object();
 
     private final UploadBatchRepository batchRepository;
     private final InvoiceRepository invoiceRepository;
@@ -115,12 +116,13 @@ public class InvoiceUploadService {
         List<Long> queuedIdsToProcess = new ArrayList<>();
         Set<String> seenHashesInThisRequest = new HashSet<>();
 
-        for (MultipartFile file : files) {
-            FileUploadResultDto itemResult = handleSingleIncomingFile(batch, file, seenHashesInThisRequest, queuedIdsToProcess);
-            results.add(itemResult);
+        synchronized (DUPLICATE_CHECK_LOCK) {
+            for (MultipartFile file : files) {
+                FileUploadResultDto itemResult = handleSingleIncomingFile(batch, file, seenHashesInThisRequest, queuedIdsToProcess);
+                results.add(itemResult);
+            }
+            refreshBatchCounters(batchId);
         }
-
-        refreshBatchCounters(batchId);
 
         for (Long invoiceId : queuedIdsToProcess) {
             workerPool.submit(() -> processQueuedInvoice(invoiceId));
@@ -143,15 +145,21 @@ public class InvoiceUploadService {
         dto.setFileSizeBytes(file != null ? file.getSize() : 0L);
 
         if (file == null || file.isEmpty() || file.getSize() <= 0) {
-            Invoice failed = persistRejectedOrFailedRecord(batch, safeOriginalName, "NONE", 0L,
-                    "Empty file (0 bytes). Please upload a valid PDF, PNG, JPG, or JPEG invoice.");
-            return mapInvoiceToResultDto(failed, false, false, failed.getErrorMessage());
+            Invoice invalidSaved = persistDocumentInDb(batch, safeOriginalName, "EMPTY_FILE", 0L,
+                    "INVALID_DOCUMENT", "Invalid document \u2014 this file is not an invoice.");
+            return mapInvoiceToResultDto(invalidSaved, true, false, invalidSaved.getErrorMessage());
         }
 
         if (file.getSize() > MAX_FILE_SIZE_BYTES) {
-            Invoice failed = persistRejectedOrFailedRecord(batch, safeOriginalName, "OVERSIZED", file.getSize(),
-                    "File exceeds maximum allowed size of 10 MB.");
-            return mapInvoiceToResultDto(failed, false, false, failed.getErrorMessage());
+            dto.setAccepted(false);
+            dto.setDuplicateInBatch(false);
+            dto.setProcessingStatus("FAILED");
+            dto.setValidationOutcome("INVALID_DOCUMENT");
+            dto.setValidationOutcomeLabel(InvoiceValidationService.toHumanOutcomeLabel("INVALID_DOCUMENT"));
+            dto.setReviewStatus("NOT_REVIEWED");
+            dto.setPaymentStatus("NOT_PAID");
+            dto.setMessage("File exceeds maximum allowed size of 10 MB.");
+            return dto;
         }
 
         String ext = extractExtension(safeOriginalName);
@@ -160,36 +168,49 @@ public class InvoiceUploadService {
         boolean validMime = contentType.isBlank() || ALLOWED_MIME_TYPES.contains(contentType);
 
         if (!validExt || !validMime) {
-            Invoice failed = persistRejectedOrFailedRecord(batch, safeOriginalName, "UNSUPPORTED", file.getSize(),
-                    "Unsupported file type. Allowed formats: PDF, PNG, JPG, JPEG.");
-            return mapInvoiceToResultDto(failed, false, false, failed.getErrorMessage());
+            Invoice invalidSaved = persistDocumentInDb(batch, safeOriginalName, "UNSUPPORTED_TYPE", file.getSize(),
+                    "INVALID_DOCUMENT", "Invalid document \u2014 this file is not an invoice.");
+            return mapInvoiceToResultDto(invalidSaved, true, false, invalidSaved.getErrorMessage());
         }
 
         String sha256;
         try {
             sha256 = computeSha256(file);
         } catch (IOException ex) {
-            Invoice failed = persistRejectedOrFailedRecord(batch, safeOriginalName, "READ_ERROR", file.getSize(),
-                    "Uploaded file stream could not be read.");
-            return mapInvoiceToResultDto(failed, false, false, failed.getErrorMessage());
+            dto.setAccepted(false);
+            dto.setDuplicateInBatch(false);
+            dto.setProcessingStatus("FAILED");
+            dto.setValidationOutcome("INVALID_DOCUMENT");
+            dto.setValidationOutcomeLabel(InvoiceValidationService.toHumanOutcomeLabel("INVALID_DOCUMENT"));
+            dto.setReviewStatus("NOT_REVIEWED");
+            dto.setPaymentStatus("NOT_PAID");
+            dto.setMessage("Uploaded file could not be read.");
+            return dto;
         }
 
         dto.setFileSha256(sha256);
 
-        Optional<Invoice> existingSameFile = invoiceRepository.findFirstByBatchIdAndFileSha256(batch.getId(), sha256);
-        if (seenHashesInThisRequest.contains(sha256) || existingSameFile.isPresent()) {
-            Invoice existing = existingSameFile.orElse(null);
+        // Reject duplicates so they are never saved into the database
+        Invoice existing = transactionTemplate.execute(status -> {
+            List<Invoice> matchingHashInvoices = invoiceRepository.findAllByFileSha256OrderByIdAsc(sha256);
+            return matchingHashInvoices.isEmpty() ? null : matchingHashInvoices.get(0);
+        });
+
+        if (seenHashesInThisRequest.contains(sha256) || existing != null) {
             dto.setInvoiceId(existing != null ? existing.getId() : null);
             dto.setAccepted(false);
             dto.setDuplicateInBatch(true);
-            dto.setProcessingStatus(existing != null ? existing.getProcessingStatus() : "SKIPPED_DUPLICATE");
+            dto.setProcessingStatus("DUPLICATE_REJECTED");
             dto.setExtractionSource(existing != null ? existing.getExtractionSource() : null);
             dto.setExtractedCharacterCount(existing != null && existing.getRawExtractedText() != null ? existing.getRawExtractedText().length() : 0);
-            dto.setValidationOutcome(existing != null ? existing.getValidationOutcome() : "PENDING");
-            dto.setValidationOutcomeLabel(InvoiceValidationService.toHumanOutcomeLabel(dto.getValidationOutcome()));
+            dto.setValidationOutcome(existing != null ? existing.getValidationOutcome() : "DUPLICATE");
+            dto.setValidationOutcomeLabel("Duplicate invoice rejected");
             dto.setReviewStatus(existing != null ? existing.getReviewStatus() : "NOT_REVIEWED");
-            dto.setPaymentStatus("EXTERNAL_NOT_CONNECTED");
-            dto.setMessage("Duplicate file ignored: identical file content is already in this batch.");
+            dto.setPaymentStatus(existing != null ? existing.getPaymentStatus() : "NOT_PAID");
+            String origLabel = existing != null
+                    ? "Original invoice #" + existing.getId() + " (" + existing.getOriginalFilename() + ")"
+                    : "earlier in this upload batch";
+            dto.setMessage("Duplicate Invoice Not Accepted: This bill already exists in the database (" + origLabel + ").");
             return dto;
         }
 
@@ -211,180 +232,218 @@ public class InvoiceUploadService {
                 Files.copy(in, targetFile, StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (IOException ex) {
-            Invoice failed = persistRejectedOrFailedRecord(batch, safeOriginalName, sha256, file.getSize(),
-                    "Failed to store uploaded file safely on server.");
-            return mapInvoiceToResultDto(failed, false, false, failed.getErrorMessage());
+            dto.setAccepted(false);
+            dto.setDuplicateInBatch(false);
+            dto.setProcessingStatus("FAILED");
+            dto.setValidationOutcome("INVALID_DOCUMENT");
+            dto.setValidationOutcomeLabel(InvoiceValidationService.toHumanOutcomeLabel("INVALID_DOCUMENT"));
+            dto.setReviewStatus("NOT_REVIEWED");
+            dto.setPaymentStatus("NOT_PAID");
+            dto.setMessage("Failed to store uploaded file.");
+            return dto;
         }
 
-        Invoice invoice = new Invoice();
-        invoice.setBatch(batch);
-        invoice.setOriginalFilename(safeOriginalName);
-        invoice.setStoredFilename("batch-" + batch.getId() + "/" + generatedFilename);
-        invoice.setFileSha256(sha256);
-        invoice.setFileSizeBytes(file.getSize());
-        invoice.setProcessingStatus("QUEUED");
-        invoice.setValidationOutcome("PENDING");
-        invoice.setReviewStatus("NOT_REVIEWED");
-        invoice.setPaymentStatus("EXTERNAL_NOT_CONNECTED");
-        Invoice saved = invoiceRepository.save(invoice);
+        Invoice saved = transactionTemplate.execute(status -> {
+            List<Invoice> recheck = invoiceRepository.findAllByFileSha256OrderByIdAsc(sha256);
+            if (!recheck.isEmpty()) {
+                return null;
+            }
+            Invoice invoice = new Invoice();
+            invoice.setBatch(batch);
+            invoice.setOriginalFilename(safeOriginalName);
+            invoice.setStoredFilename("batch-" + batch.getId() + "/" + generatedFilename);
+            invoice.setFileSha256(sha256);
+            invoice.setFileSizeBytes(file.getSize());
+            invoice.setProcessingStatus("QUEUED");
+            invoice.setValidationOutcome("PENDING");
+            invoice.setReviewStatus("NOT_REVIEWED");
+            invoice.setPaymentStatus("NOT_PAID");
+            return invoiceRepository.save(invoice);
+        });
+
+        if (saved == null) {
+            Invoice existingAfterRace = invoiceRepository.findAllByFileSha256OrderByIdAsc(sha256).stream().findFirst().orElse(null);
+            dto.setInvoiceId(existingAfterRace != null ? existingAfterRace.getId() : null);
+            dto.setAccepted(false);
+            dto.setDuplicateInBatch(true);
+            dto.setProcessingStatus("DUPLICATE_REJECTED");
+            dto.setValidationOutcomeLabel("Duplicate invoice rejected");
+            dto.setMessage("Duplicate Invoice Not Accepted: This bill already exists in the database.");
+            return dto;
+        }
 
         queuedIdsToProcess.add(saved.getId());
         return mapInvoiceToResultDto(saved, true, false, "File uploaded and queued for extraction and validation.");
     }
 
-    private Invoice persistRejectedOrFailedRecord(
+    private Invoice persistDocumentInDb(
             UploadBatch batch,
             String originalFilename,
             String sha256Placeholder,
             long sizeBytes,
-            String errorMessage
+            String outcome,
+            String message
     ) {
         String paddedHash = String.format("%-64s", sha256Placeholder).replace(' ', '0');
         if (paddedHash.length() > 64) {
             paddedHash = paddedHash.substring(0, 64);
         }
-        Invoice failed = new Invoice();
-        failed.setBatch(batch);
-        failed.setOriginalFilename(originalFilename);
-        failed.setStoredFilename("REJECTED_BEFORE_STORAGE");
-        failed.setFileSha256(paddedHash);
-        failed.setFileSizeBytes(Math.max(sizeBytes, 0L));
-        failed.setProcessingStatus("FAILED");
-        failed.setValidationOutcome("FAILED");
-        failed.setReviewStatus("NOT_REVIEWED");
-        failed.setPaymentStatus("EXTERNAL_NOT_CONNECTED");
-        failed.setErrorMessage(errorMessage);
-        return invoiceRepository.save(failed);
+        Invoice rec = new Invoice();
+        rec.setBatch(batch);
+        rec.setOriginalFilename(originalFilename);
+        rec.setStoredFilename("STORED_METADATA_ONLY");
+        rec.setFileSha256(paddedHash);
+        rec.setFileSizeBytes(Math.max(sizeBytes, 0L));
+        rec.setProcessingStatus("COMPLETED");
+        rec.setValidationOutcome(outcome);
+        rec.setReviewStatus("NOT_REVIEWED");
+        rec.setPaymentStatus("NOT_PAID");
+        rec.setErrorMessage(message);
+        return invoiceRepository.save(rec);
     }
 
     public void processQueuedInvoice(Long invoiceId) {
-        Map<String, Object> claimInfo = transactionTemplate.execute(status -> {
-            Invoice inv = invoiceRepository.findById(invoiceId).orElse(null);
-            if (inv == null || !"QUEUED".equals(inv.getProcessingStatus())) {
-                return null;
+        Long batchId = null;
+        try {
+            Map<String, Object> claimInfo = transactionTemplate.execute(status -> {
+                Invoice inv = invoiceRepository.findById(invoiceId).orElse(null);
+                if (inv == null || !"QUEUED".equals(inv.getProcessingStatus())) {
+                    return null;
+                }
+                inv.setProcessingStatus("PROCESSING");
+                invoiceRepository.save(inv);
+
+                Map<String, Object> info = new HashMap<>();
+                info.put("batchId", inv.getBatch() != null ? inv.getBatch().getId() : null);
+                info.put("storedFilename", inv.getStoredFilename());
+                info.put("originalFilename", inv.getOriginalFilename());
+                return info;
+            });
+
+            if (claimInfo == null) {
+                return;
             }
-            inv.setProcessingStatus("PROCESSING");
-            invoiceRepository.save(inv);
 
-            Map<String, Object> info = new HashMap<>();
-            info.put("batchId", inv.getBatch() != null ? inv.getBatch().getId() : null);
-            info.put("storedFilename", inv.getStoredFilename());
-            info.put("originalFilename", inv.getOriginalFilename());
-            return info;
-        });
+            batchId = (Long) claimInfo.get("batchId");
+            if (batchId != null) {
+                try { refreshBatchCounters(batchId); } catch (Exception ignored) {}
+            }
 
-        if (claimInfo == null) {
-            return;
-        }
+            String storedFilename = (String) claimInfo.get("storedFilename");
+            String originalFilename = (String) claimInfo.get("originalFilename");
 
-        Long batchId = (Long) claimInfo.get("batchId");
-        if (batchId != null) {
-            refreshBatchCounters(batchId);
-        }
-
-        String storedFilename = (String) claimInfo.get("storedFilename");
-        String originalFilename = (String) claimInfo.get("originalFilename");
-
-        DocumentTextExtractionService.ExtractionOutcome textOutcome;
-        if ("REJECTED_BEFORE_STORAGE".equals(storedFilename)) {
-            textOutcome = DocumentTextExtractionService.ExtractionOutcome.fail("Cannot process file that failed initial upload validation.");
-        } else {
+            DocumentTextExtractionService.ExtractionOutcome textOutcome;
             Path storedPath = uploadRootDir.resolve(storedFilename).normalize();
             if (!storedPath.startsWith(uploadRootDir)) {
-                textOutcome = DocumentTextExtractionService.ExtractionOutcome.fail("Invalid document storage path.");
+                textOutcome = DocumentTextExtractionService.ExtractionOutcome.fail("No readable text found.");
             } else {
                 textOutcome = textExtractionService.extractText(storedPath, originalFilename);
             }
-        }
 
-        if (!textOutcome.isSuccess()) {
-            transactionTemplate.executeWithoutResult(status -> {
+            if (!textOutcome.isSuccess()) {
+                final Long bId = batchId;
+                transactionTemplate.executeWithoutResult(status -> {
+                    Invoice inv = invoiceRepository.findById(invoiceId).orElse(null);
+                    if (inv == null) return;
+                    inv.setRawExtractedText("");
+                    inv.setExtractionSource(null);
+                    inv.setProcessingStatus("COMPLETED");
+                    inv.setValidationOutcome("INVALID_DOCUMENT");
+                    inv.setErrorMessage("Invalid document \u2014 this file is not an invoice.");
+                    invoiceRepository.save(inv);
+                });
+                if (bId != null) {
+                    try { refreshBatchCounters(bId); } catch (Exception ignored) {}
+                }
+                return;
+            }
+
+            StructuredInvoiceExtractionService.StructuredExtractionResult fieldResult =
+                    structuredExtractionService.extractFieldsWithImage(textOutcome.getExtractedText(), textOutcome.getExtractionSource(), storedPath);
+
+            @SuppressWarnings("unchecked")
+            List<String> uncertainNotes = new ArrayList<String>(fieldResult.getUncertainOrConflictingFields());
+
+            Boolean fieldsSaved = transactionTemplate.execute(status -> {
                 Invoice inv = invoiceRepository.findById(invoiceId).orElse(null);
-                if (inv == null) return;
-                inv.setRawExtractedText(null);
-                inv.setExtractionSource(null);
-                inv.setProcessingStatus("FAILED");
-                inv.setValidationOutcome("FAILED");
-                inv.setErrorMessage(textOutcome.getErrorMessage());
-                invoiceRepository.save(inv);
+                if (inv == null) return false;
+
+                inv.setRawExtractedText(textOutcome.getExtractedText());
+                inv.setExtractionSource(fieldResult.getExtractionSource());
+                inv.setVendorName(fieldResult.getVendorName());
+                inv.setInvoiceNumber(fieldResult.getInvoiceNumber());
+                inv.setInvoiceDate(fieldResult.getInvoiceDate());
+                inv.setDueDate(fieldResult.getDueDate());
+                inv.setCurrency(fieldResult.getCurrency());
+                inv.setPoNumber(fieldResult.getPoNumber());
+                inv.setBillTo(fieldResult.getBillTo());
+                inv.setShipTo(fieldResult.getShipTo());
+                inv.setSubtotal(fieldResult.getSubtotal());
+                inv.setTaxAmount(fieldResult.getTaxAmount());
+                inv.setTaxRate(fieldResult.getTaxRate());
+                inv.setDiscountAmount(fieldResult.getDiscountAmount());
+                inv.setTotalAmount(fieldResult.getTotalAmount());
+                inv.setProcessingStatus("COMPLETED");
+                inv.setReviewStatus("NOT_REVIEWED");
+                inv.setErrorMessage(null);
+                Invoice savedInv = invoiceRepository.save(inv);
+
+                lineItemRepository.deleteByInvoiceId(savedInv.getId());
+                for (Object liObj : fieldResult.getLineItems()) {
+                    StructuredInvoiceExtractionService.ExtractedLineItem srcItem =
+                            (StructuredInvoiceExtractionService.ExtractedLineItem) liObj;
+                    InvoiceLineItem entityItem = new InvoiceLineItem();
+                    entityItem.setInvoice(savedInv);
+                    entityItem.setLineNumber(srcItem.getLineNumber());
+                    entityItem.setDescription(srcItem.getDescription());
+                    entityItem.setQuantity(srcItem.getQuantity());
+                    entityItem.setUnitPrice(srcItem.getUnitPrice());
+                    entityItem.setLineAmount(srcItem.getLineAmount());
+                    lineItemRepository.save(entityItem);
+                }
+
+                Map<String, Object> meta = new LinkedHashMap<>();
+                meta.put("documentExtractionSource", textOutcome.getExtractionSource());
+                meta.put("fieldExtractionSource", fieldResult.getExtractionSource());
+                meta.put("statusNote", fieldResult.getStatusNote());
+                meta.put("missingFields", fieldResult.getMissingFields());
+                meta.put("uncertainOrConflictingFields", uncertainNotes);
+                extractionNotesByInvoiceId.put(savedInv.getId(), meta);
+                return true;
             });
+
+            if (Boolean.TRUE.equals(fieldsSaved)) {
+                try {
+                    validationService.validateAndPersist(invoiceId, uncertainNotes);
+                } catch (Exception valEx) {
+                    transactionTemplate.executeWithoutResult(status -> {
+                        Invoice inv = invoiceRepository.findById(invoiceId).orElse(null);
+                        if (inv != null) {
+                            inv.setProcessingStatus("COMPLETED");
+                            inv.setValidationOutcome("NEEDS_HUMAN_REVIEW");
+                            invoiceRepository.save(inv);
+                        }
+                    });
+                }
+            }
+
             if (batchId != null) {
-                refreshBatchCounters(batchId);
+                try { refreshBatchCounters(batchId); } catch (Exception ignored) {}
             }
-            return;
-        }
-
-        StructuredInvoiceExtractionService.StructuredExtractionResult fieldResult =
-                structuredExtractionService.extractFields(textOutcome.getExtractedText(), textOutcome.getExtractionSource());
-
-        @SuppressWarnings("unchecked")
-        List<String> uncertainNotes = new ArrayList<String>(fieldResult.getUncertainOrConflictingFields());
-
-        Boolean fieldsSaved = transactionTemplate.execute(status -> {
-            Invoice inv = invoiceRepository.findById(invoiceId).orElse(null);
-            if (inv == null) return false;
-
-            inv.setRawExtractedText(textOutcome.getExtractedText());
-
-            if (!fieldResult.isSuccess()) {
-                inv.setExtractionSource(textOutcome.getExtractionSource());
-                inv.setProcessingStatus("FAILED");
-                inv.setValidationOutcome("FAILED");
-                inv.setErrorMessage(fieldResult.getErrorMessage());
-                invoiceRepository.save(inv);
-                return false;
+        } catch (Throwable ex) {
+            ex.printStackTrace();
+            try {
+                transactionTemplate.executeWithoutResult(status -> {
+                    Invoice inv = invoiceRepository.findById(invoiceId).orElse(null);
+                    if (inv == null) return;
+                    inv.setProcessingStatus("COMPLETED");
+                    inv.setValidationOutcome("NEEDS_HUMAN_REVIEW");
+                    invoiceRepository.save(inv);
+                });
+            } catch (Exception ignored) {}
+            if (batchId != null) {
+                try { refreshBatchCounters(batchId); } catch (Exception ignored) {}
             }
-
-            inv.setExtractionSource(fieldResult.getExtractionSource());
-            inv.setVendorName(fieldResult.getVendorName());
-            inv.setInvoiceNumber(fieldResult.getInvoiceNumber());
-            inv.setInvoiceDate(fieldResult.getInvoiceDate());
-            inv.setDueDate(fieldResult.getDueDate());
-            inv.setCurrency(fieldResult.getCurrency());
-            inv.setPoNumber(fieldResult.getPoNumber());
-            inv.setBillTo(fieldResult.getBillTo());
-            inv.setShipTo(fieldResult.getShipTo());
-            inv.setSubtotal(fieldResult.getSubtotal());
-            inv.setTaxAmount(fieldResult.getTaxAmount());
-            inv.setTaxRate(fieldResult.getTaxRate());
-            inv.setDiscountAmount(fieldResult.getDiscountAmount());
-            inv.setTotalAmount(fieldResult.getTotalAmount());
-            inv.setProcessingStatus("FIELDS_EXTRACTED");
-            inv.setReviewStatus("NOT_REVIEWED");
-            inv.setPaymentStatus("EXTERNAL_NOT_CONNECTED");
-            inv.setErrorMessage(null);
-            Invoice savedInv = invoiceRepository.save(inv);
-
-            lineItemRepository.deleteByInvoiceId(savedInv.getId());
-            for (Object liObj : fieldResult.getLineItems()) {
-                StructuredInvoiceExtractionService.ExtractedLineItem srcItem =
-                        (StructuredInvoiceExtractionService.ExtractedLineItem) liObj;
-                InvoiceLineItem entityItem = new InvoiceLineItem();
-                entityItem.setInvoice(savedInv);
-                entityItem.setLineNumber(srcItem.getLineNumber());
-                entityItem.setDescription(srcItem.getDescription());
-                entityItem.setQuantity(srcItem.getQuantity());
-                entityItem.setUnitPrice(srcItem.getUnitPrice());
-                entityItem.setLineAmount(srcItem.getLineAmount());
-                lineItemRepository.save(entityItem);
-            }
-
-            Map<String, Object> meta = new LinkedHashMap<>();
-            meta.put("documentExtractionSource", textOutcome.getExtractionSource());
-            meta.put("fieldExtractionSource", fieldResult.getExtractionSource());
-            meta.put("statusNote", fieldResult.getStatusNote());
-            meta.put("missingFields", fieldResult.getMissingFields());
-            meta.put("uncertainOrConflictingFields", uncertainNotes);
-            extractionNotesByInvoiceId.put(savedInv.getId(), meta);
-            return true;
-        });
-
-        if (Boolean.TRUE.equals(fieldsSaved)) {
-            validationService.validateAndPersist(invoiceId, uncertainNotes);
-        }
-
-        if (batchId != null) {
-            refreshBatchCounters(batchId);
         }
     }
 
@@ -394,9 +453,6 @@ public class InvoiceUploadService {
 
         if (!"FAILED".equals(inv.getProcessingStatus())) {
             throw new IllegalStateException("Only invoices with FAILED status can be retried. Current status: " + inv.getProcessingStatus());
-        }
-        if ("REJECTED_BEFORE_STORAGE".equals(inv.getStoredFilename())) {
-            throw new IllegalStateException("File failed initial upload validation (empty, oversized, or unsupported format) and must be re-uploaded.");
         }
 
         inv.setProcessingStatus("QUEUED");
@@ -515,7 +571,6 @@ public class InvoiceUploadService {
         }
 
         inv.setProcessingStatus("COMPLETED");
-        inv.setPaymentStatus("EXTERNAL_NOT_CONNECTED");
         invoiceRepository.save(inv);
 
         validationService.validateAndPersist(invoiceId, List.of());
@@ -554,7 +609,6 @@ public class InvoiceUploadService {
         reviewDecisionRepository.save(rd);
 
         inv.setReviewStatus(decision);
-        inv.setPaymentStatus("EXTERNAL_NOT_CONNECTED");
         invoiceRepository.save(inv);
 
         return getInvoiceExtractionDetails(invoiceId);
@@ -646,22 +700,7 @@ public class InvoiceUploadService {
         fields.put("totalAmount", inv.getTotalAmount());
         body.put("extractedFields", fields);
         body.put("lineItems", itemMaps);
-        List revList = new ArrayList();
-        try {
-            revList.addAll(reviewDecisionRepository.findByInvoiceIdOrderByIdDesc(invoiceId));
-        } catch (Exception ignored) {
-            revList = List.of();
-        }
-        List revMaps = new ArrayList();
-        for (Object rdObj : revList) {
-            ReviewDecision rd = (ReviewDecision) rdObj;
-            Map rm = new LinkedHashMap();
-            rm.put("decision", rd.getDecision());
-            rm.put("reviewerName", rd.getReviewerName());
-            rm.put("notes", rd.getNotes());
-            rm.put("decidedAt", rd.getDecidedAt() != null ? rd.getDecidedAt().toString() : null);
-        }
-
+        body.put("validationIssues", issueMaps);
         body.put("missingFields", cachedMeta.getOrDefault("missingFields", Collections.emptyList()));
         body.put("uncertainOrConflictingFields", cachedMeta.getOrDefault("uncertainOrConflictingFields", Collections.emptyList()));
         body.put("rawExtractedText", inv.getRawExtractedText());
@@ -671,7 +710,6 @@ public class InvoiceUploadService {
         body.put("updatedAt", inv.getUpdatedAt());
         return body;
     }
-
 
     public List getAllInvoices(Long batchId) {
         List rawList = new ArrayList();
@@ -703,6 +741,7 @@ public class InvoiceUploadService {
             }
             row.put("originalFilename", inv.getOriginalFilename());
             row.put("fileSizeBytes", inv.getFileSizeBytes());
+            row.put("fileSha256", inv.getFileSha256());
             row.put("processingStatus", inv.getProcessingStatus());
             row.put("extractionSource", inv.getExtractionSource());
             row.put("validationOutcome", inv.getValidationOutcome());
@@ -735,6 +774,7 @@ public class InvoiceUploadService {
         }
         return result;
     }
+
     public BatchStatusResponseDto getBatchStatus(Long batchId) {
         UploadBatch batch = batchRepository.findById(batchId)
                 .orElseThrow(() -> new IllegalArgumentException("Batch not found: " + batchId));
@@ -821,6 +861,53 @@ public class InvoiceUploadService {
             batch.setStatus(inFlight == 0 && total > 0 ? "COMPLETED" : "IN_PROGRESS");
             batchRepository.save(batch);
         });
+    }
+
+    public Map<String, Object> updatePaymentStatus(Long invoiceId, Map<String, Object> payload) {
+        if (payload == null || payload.get("paymentStatus") == null) {
+            throw new IllegalArgumentException("paymentStatus is required (NOT_PAID or PAID).");
+        }
+        String raw = payload.get("paymentStatus").toString().trim().toUpperCase(Locale.ROOT);
+        if (!"NOT_PAID".equals(raw) && !"PAID".equals(raw)) {
+            throw new IllegalArgumentException("Invalid paymentStatus: " + raw + ". Allowed values: NOT_PAID, PAID.");
+        }
+        Invoice inv = invoiceRepository.findById(invoiceId)
+                .orElseThrow(() -> new IllegalArgumentException("Invoice not found: " + invoiceId));
+        inv.setPaymentStatus(raw);
+        invoiceRepository.save(inv);
+        return getInvoiceExtractionDetails(invoiceId);
+    }
+
+    public void deleteInvoice(Long invoiceId) {
+        if (invoiceId == null) {
+            throw new IllegalArgumentException("Invoice ID is required.");
+        }
+        Invoice inv = invoiceRepository.findById(invoiceId)
+                .orElseThrow(() -> new IllegalArgumentException("Invoice not found: " + invoiceId));
+        Long batchId = inv.getBatch() != null ? inv.getBatch().getId() : null;
+
+        transactionTemplate.executeWithoutResult(status -> {
+            try {
+                lineItemRepository.deleteByInvoiceId(invoiceId);
+            } catch (Exception ignored) {
+                lineItemRepository.findByInvoiceIdOrderByLineNumberAsc(invoiceId)
+                        .forEach(lineItemRepository::delete);
+            }
+            try {
+                validationIssueRepository.deleteByInvoiceId(invoiceId);
+            } catch (Exception ignored) {
+                validationIssueRepository.findByInvoiceIdOrderByIdAsc(invoiceId)
+                        .forEach(validationIssueRepository::delete);
+            }
+            reviewDecisionRepository.findByInvoiceIdOrderByIdDesc(invoiceId)
+                    .forEach(reviewDecisionRepository::delete);
+            invoiceRepository.delete(inv);
+        });
+
+        extractionNotesByInvoiceId.remove(invoiceId);
+        if (batchId != null) {
+            refreshBatchCounters(batchId);
+        }
     }
 
     private FileUploadResultDto mapInvoiceToResultDto(Invoice inv, boolean accepted, boolean duplicate, String message) {

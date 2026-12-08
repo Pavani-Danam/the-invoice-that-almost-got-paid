@@ -1,4 +1,4 @@
-﻿package com.smartdocs.invoice.controller;
+package com.smartdocs.invoice.controller;
 
 import com.smartdocs.invoice.dto.BatchStatusResponseDto;
 import com.smartdocs.invoice.dto.FileUploadResultDto;
@@ -101,6 +101,45 @@ public class InvoiceController {
             return ResponseEntity.badRequest().body(err);
         }
     }
+@PatchMapping("/{id}/payment-status")
+public ResponseEntity updatePaymentStatus(
+        @PathVariable Long id,
+        @RequestHeader(value = "X-Reviewer-Token", required = false) String token,
+        @RequestBody Map payload
+) {
+    ResponseEntity authErr = checkReviewAuth(token);
+    if (authErr != null) return authErr;
+    try {
+        return ResponseEntity.ok(uploadService.updatePaymentStatus(id, payload));
+    } catch (IllegalArgumentException ex) {
+        Map err = new LinkedHashMap();
+        err.put("error", ex.getMessage());
+        return ResponseEntity.badRequest().body(err);
+    }
+}
+
+@DeleteMapping("/{id}")
+public ResponseEntity deleteInvoice(
+        @PathVariable Long id,
+        @RequestHeader(value = "X-Reviewer-Token", required = false) String token
+) {
+    ResponseEntity authErr = checkReviewAuth(token);
+    if (authErr != null) return authErr;
+    try {
+        uploadService.deleteInvoice(id);
+        Map body = new LinkedHashMap();
+        body.put("deleted", true);
+        body.put("invoiceId", id);
+        return ResponseEntity.ok(body);
+    } catch (IllegalArgumentException ex) {
+        Map err = new LinkedHashMap();
+        err.put("error", ex.getMessage());
+        return ResponseEntity.status(org.springframework.http.HttpStatus.NOT_FOUND).body(err);
+    }
+}
+
+    
+
 
     @GetMapping("/{id}/validation")
     public ResponseEntity getValidationFindings(@PathVariable Long id) {

@@ -34,3 +34,32 @@ body {
   font-family: "JetBrains Mono", Consolas, "Courier New", monospace;
   font-variant-numeric: tabular-nums;
 }
+.smartdocs-ledger-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.smartdocs-ledger-table th,
+.smartdocs-ledger-table td {
+  vertical-align: middle;
+}
+.smartdocs-outcome-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.smartdocs-payment-select {
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}

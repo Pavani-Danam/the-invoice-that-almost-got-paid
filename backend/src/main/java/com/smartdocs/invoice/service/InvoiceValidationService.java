@@ -1,18 +1,23 @@
 package com.smartdocs.invoice.service;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
 import com.smartdocs.invoice.entity.Invoice;
 import com.smartdocs.invoice.entity.InvoiceLineItem;
 import com.smartdocs.invoice.entity.ValidationIssue;
 import com.smartdocs.invoice.repository.InvoiceLineItemRepository;
 import com.smartdocs.invoice.repository.InvoiceRepository;
 import com.smartdocs.invoice.repository.ValidationIssueRepository;
-import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
-
-import java.math.BigDecimal;
-import java.math.RoundingMode;
-import java.time.LocalDate;
-import java.util.*;
 
 @Service
 public class InvoiceValidationService {
@@ -104,42 +109,114 @@ public class InvoiceValidationService {
         this.validationIssueRepository = validationIssueRepository;
     }
 
+    public static boolean looksLikeRecognizableInvoice(Invoice invoice) {
+        if (invoice == null) return false;
+        String text = invoice.getRawExtractedText();
+        String stripped = isBlankStatic(text)
+                ? ""
+                : text.replaceAll("(?m)^=== \\[Page .*?\\] ===\\s*", "").trim();
+
+        String alnumOnly = stripped.replaceAll("[^A-Za-z0-9]", "");
+        if (alnumOnly.length() < 6) {
+            return false;
+        }
+
+        boolean looksLikeNonInvoicePage = Pattern.compile(
+                "\\b(?:chapter|textbook|exercise|question|answer|theorem|definition|syllabus|lecture|homework|problem\\s*set|python\\s+3\\.|setup|installer|wizard|next\\s*>|taskbar|browser)\\b",
+                Pattern.CASE_INSENSITIVE
+        ).matcher(stripped).find();
+
+        Matcher strongInvoiceCueMatcher = Pattern.compile(
+                "\\b(?:invoice|tax\\s+invoice|bill|food\\s+bill|cash\\s+memo|receipt|subtotal|sub\\s*total|total\\s+due|amount\\s+due|grand\\s+total|total\\s+amount|balance\\s+due|amount\\s+payable|net\\s+payable|cgst|sgst|igst|gst|gstin|vat|po\\s*(?:no|number|#)|due\\s+date|invoice\\s+date|inv[-_ ]?\\d+|inr|usd|eur|gbp|rs\\.?)\\b|[\\$\\u20B9\\u20AC\\u00A3]",
+                Pattern.CASE_INSENSITIVE
+        ).matcher(stripped);
+
+        int strongCueCount = 0;
+        while (strongInvoiceCueMatcher.find()) {
+            strongCueCount++;
+        }
+
+        boolean hasCurrencyAndAmount = Pattern.compile(
+                "(?:[\\$\\u20B9\\u20AC\\u00A3]|\\b(?:INR|USD|EUR|GBP|Rs\\.?)\\b)\\s*[0-9]+(?:,[0-9]{2,3})*(?:\\.[0-9]{1,2})?",
+                Pattern.CASE_INSENSITIVE
+        ).matcher(stripped).find();
+
+        boolean hasInvoiceNumberPattern = !isBlankStatic(invoice.getInvoiceNumber())
+                && Pattern.compile("\\b(?:INV|BILL|RCPT|REC|CHK|VCH)[\\-_#]?[A-Z0-9]{2,}\\b", Pattern.CASE_INSENSITIVE)
+                .matcher(invoice.getInvoiceNumber().trim()).find();
+
+        boolean hasCoreInvoicePair = (invoice.getTotalAmount() != null || hasCurrencyAndAmount)
+                && (!isBlankStatic(invoice.getVendorName()) || hasInvoiceNumberPattern || strongCueCount >= 1);
+
+        if (looksLikeNonInvoicePage && strongCueCount < 2 && !hasInvoiceNumberPattern) {
+            return false;
+        }
+
+        return strongCueCount >= 1 || hasInvoiceNumberPattern || hasCoreInvoicePair;
+    }
+
+    private boolean hasAllFiveRequiredFields(Invoice inv) {
+        return !isBlank(inv.getVendorName())
+                && !isBlank(inv.getInvoiceNumber())
+                && inv.getInvoiceDate() != null
+                && !isBlank(inv.getCurrency())
+                && inv.getTotalAmount() != null;
+    }
+
     @Transactional
     public ValidationSummary validateAndPersist(Long invoiceId, List<String> uncertainOrConflictingNotes) {
         Invoice invoice = invoiceRepository.findById(invoiceId)
                 .orElseThrow(() -> new IllegalArgumentException("Invoice not found: " + invoiceId));
 
+        if (!looksLikeRecognizableInvoice(invoice)) {
+            validationIssueRepository.deleteByInvoiceId(invoiceId);
+            lineItemRepository.deleteByInvoiceId(invoiceId);
+            invoice.setProcessingStatus("COMPLETED");
+            invoice.setValidationOutcome("INVALID_DOCUMENT");
+            invoice.setErrorMessage("Not an invoice");
+            if (isBlank(invoice.getReviewStatus())) {
+                invoice.setReviewStatus("NOT_REVIEWED");
+            }
+            if (isBlank(invoice.getPaymentStatus())) {
+                invoice.setPaymentStatus("NOT_PAID");
+            }
+            invoiceRepository.save(invoice);
+
+            ValidationSummary redSummary = new ValidationSummary();
+            redSummary.setInvoiceId(invoice.getId());
+            redSummary.setProcessingStatus(invoice.getProcessingStatus());
+            redSummary.setValidationOutcome(invoice.getValidationOutcome());
+            redSummary.setOutcomeLabel(toHumanOutcomeLabel("INVALID_DOCUMENT"));
+            redSummary.setReviewStatus(invoice.getReviewStatus());
+            redSummary.setPaymentStatus(invoice.getPaymentStatus());
+            redSummary.setHumanReviewRequired(true);
+            redSummary.setIssues(List.of());
+            return redSummary;
+        }
+
         List<InvoiceLineItem> lineItems = lineItemRepository.findByInvoiceIdOrderByLineNumberAsc(invoiceId);
         List<ValidationFinding> findings = new ArrayList<>();
 
-        // Rule 1: Missing required fields (vendor_name, invoice_number, invoice_date, currency, total_amount)
         checkMissingRequiredFields(invoice, findings);
-
-        // Rule 2: Line-item amounts that do not match quantity x unit price (+/- 0.02 tolerance)
         checkLineItemArithmetic(lineItems, findings);
-
-        // Rule 3: Line-item totals that do not match stated subtotal (+/- 0.02 tolerance)
         checkLineItemsMatchSubtotal(invoice, lineItems, findings);
-
-        // Rule 4: Subtotal, tax, discount, and total reconciliation (+/- 0.02 tolerance)
         checkGrandTotalReconciliation(invoice, findings);
-
-        // Rule 5: Zero, negative, or suspiciously large invoice totals
         checkSuspiciousTotals(invoice, findings);
-
-        // Rule 6: Invalid or unusual invoice and due dates
         checkInvoiceAndDueDates(invoice, findings);
-
-        // Rule 7: Possible duplicates based on normalized vendor name + invoice number (never amount alone)
         checkVendorAndInvoiceNumberDuplicates(invoice, findings);
-
-        // Rule 8: Possible duplicate files (identical SHA-256 content fingerprint across invoices/batches)
         checkFileHashDuplicates(invoice, findings);
 
-        // Rule 9 & 10: Uncertain/unreadable fields and conflicting values detected during extraction
-        checkExtractionUncertaintyAndConflicts(invoice, uncertainOrConflictingNotes, findings);
+        if (!isBlank(invoice.getVendorName()) && invoice.getVendorName().trim().length() < 2) {
+            findings.add(finding(
+                    "LOW_CONFIDENCE_VENDOR_NAME", "WARNING", "vendor_name",
+                    invoice.getVendorName().trim(), "Clear vendor or merchant name",
+                    "Extracted vendor name \"" + invoice.getVendorName().trim() + "\" is unclear or incomplete.",
+                    "Unclear vendor identification requires human review before payment."
+            ));
+        }
 
-        // Persist fresh validation_issues rows deterministically
+        checkExtractionUncertaintyAndConflicts(uncertainOrConflictingNotes, findings);
+
         validationIssueRepository.deleteByInvoiceId(invoiceId);
         for (ValidationFinding f : findings) {
             ValidationIssue entity = new ValidationIssue();
@@ -152,16 +229,16 @@ public class InvoiceValidationService {
             validationIssueRepository.save(entity);
         }
 
-        // Never mark an invoice "Approved" or "Safe to Pay" and never mark payment confirmed
-        boolean hasIssues = !findings.isEmpty();
-        String outcome = hasIssues ? "NEEDS_HUMAN_REVIEW" : "NO_ISSUES_DETECTED";
+        boolean allFivePresent = hasAllFiveRequiredFields(invoice);
+        String outcome = allFivePresent ? "NO_ISSUES_DETECTED" : "NEEDS_HUMAN_REVIEW";
         invoice.setProcessingStatus("COMPLETED");
         invoice.setValidationOutcome(outcome);
-        if (invoice.getReviewStatus() == null || invoice.getReviewStatus().isBlank()) {
+        invoice.setErrorMessage(null);
+        if (isBlank(invoice.getReviewStatus())) {
             invoice.setReviewStatus("NOT_REVIEWED");
         }
-        if (invoice.getPaymentStatus() == null || invoice.getPaymentStatus().isBlank()) {
-            invoice.setPaymentStatus("EXTERNAL_NOT_CONNECTED");
+        if (isBlank(invoice.getPaymentStatus())) {
+            invoice.setPaymentStatus("NOT_PAID");
         }
         invoiceRepository.save(invoice);
 
@@ -191,8 +268,8 @@ public class InvoiceValidationService {
             findings.add(finding(
                     "MISSING_REQUIRED_FIELD", "ERROR", "vendor_name",
                     "MISSING", "Non-empty vendor or supplier name",
-                    "Vendor or supplier name is missing from the extracted invoice fields.",
-                    "Paying an invoice without a verified supplier identity risks misdirected funds or unauthorized billing."
+                    "Vendor name is missing from the extracted invoice fields.",
+                    "Vendor name is required to verify who issued the invoice."
             ));
         }
         if (isBlank(inv.getInvoiceNumber())) {
@@ -200,31 +277,31 @@ public class InvoiceValidationService {
                     "MISSING_REQUIRED_FIELD", "ERROR", "invoice_number",
                     "MISSING", "Unique supplier invoice number",
                     "Invoice number is missing or could not be read from the document.",
-                    "Without an invoice number, duplicate submissions cannot be reliably matched against prior payments."
+                    "Invoice number is required to uniquely identify the invoice and prevent duplicates."
             ));
         }
         if (inv.getInvoiceDate() == null) {
             findings.add(finding(
                     "MISSING_REQUIRED_FIELD", "ERROR", "invoice_date",
-                    "MISSING", "Valid invoice issue date (YYYY-MM-DD)",
+                    "MISSING", "Valid invoice date (YYYY-MM-DD)",
                     "Invoice date is missing or unreadable.",
-                    "Invoice date is required to verify billing period validity, payment terms, and aging."
+                    "Invoice date is required to verify billing date and payment timing."
             ));
         }
         if (isBlank(inv.getCurrency())) {
             findings.add(finding(
-                    "MISSING_REQUIRED_FIELD", "WARNING", "currency",
-                    "MISSING", "ISO currency code (e.g., USD, INR, EUR)",
-                    "Currency symbol or code is missing or ambiguous.",
-                    "Disbursing the numeric amount in the wrong currency can cause major overpayment or underpayment."
+                    "MISSING_REQUIRED_FIELD", "ERROR", "currency",
+                    "MISSING", "Currency code (e.g., INR, USD)",
+                    "Currency is missing or could not be determined.",
+                    "Currency is required to interpret the total due accurately."
             ));
         }
         if (inv.getTotalAmount() == null) {
             findings.add(finding(
                     "MISSING_REQUIRED_FIELD", "ERROR", "total_amount",
-                    "MISSING", "Numeric total amount due",
-                    "Total amount due is missing or unreadable.",
-                    "Cannot verify payment liability when no final total amount was extracted."
+                    "MISSING", "Numeric total due",
+                    "Total due is missing or unreadable.",
+                    "Total due is required to verify the payable amount."
             ));
         }
     }
@@ -246,7 +323,7 @@ public class InvoiceValidationService {
                             "Line " + item.getLineNumber() + " (" + desc + "): quantity " + qty.stripTrailingZeros().toPlainString()
                                     + " x unit price " + unit.toPlainString() + " equals " + expected.toPlainString()
                                     + ", but stated line amount is " + statedAmount.toPlainString() + " (difference: " + diff.toPlainString() + ").",
-                            "Line-item arithmetic errors directly inflate or distort the invoice subtotal before tax."
+                            "Line-item arithmetic discrepancy requires human review."
                     ));
                 }
             }
@@ -275,7 +352,7 @@ public class InvoiceValidationService {
                         statedSubtotal.toPlainString(), sum.toPlainString(),
                         "Line items sum to " + sum.toPlainString() + ", but stated Subtotal is " + statedSubtotal.toPlainString()
                                 + " (difference: " + diff.toPlainString() + ").",
-                        "A subtotal that disagrees with itemized charges indicates either an unitemized surcharge or an addition error."
+                        "Subtotal mismatch against line items requires human review."
                 ));
             }
         }
@@ -299,7 +376,7 @@ public class InvoiceValidationService {
                     "Subtotal (" + subtotal.toPlainString() + ") + Tax (" + tax.toPlainString() + ") - Discount (" + discount.toPlainString()
                             + ") equals " + expectedTotal.toPlainString() + ", but stated Total Amount is " + statedTotal.toPlainString()
                             + " (difference: " + diff.toPlainString() + ").",
-                    "Paying the stated total without reconciling tax and discount math risks overpaying the vendor."
+                    "Total due discrepancy against subtotal/tax/discount requires human review."
             ));
         }
 
@@ -314,7 +391,7 @@ public class InvoiceValidationService {
                         "Stated tax rate of " + inv.getTaxRate().stripTrailingZeros().toPlainString() + "% on subtotal "
                                 + subtotal.toPlainString() + " equals " + expectedTax.toPlainString()
                                 + ", but stated tax amount is " + tax.toPlainString() + ".",
-                        "Mismatched tax percentages can indicate misapplied GST/VAT brackets or manual rounding alterations."
+                        "Tax rate and tax amount mismatch requires human review."
                 ));
             }
         }
@@ -325,26 +402,19 @@ public class InvoiceValidationService {
         if (total == null) {
             return;
         }
-        if (total.compareTo(BigDecimal.ZERO) == 0) {
+        if (total.compareTo(BigDecimal.ZERO) <= 0) {
             findings.add(finding(
                     "ZERO_OR_NEGATIVE_TOTAL", "ERROR", "total_amount",
                     total.toPlainString(), "Positive amount > 0.00",
-                    "Invoice total amount is 0.00.",
-                    "Zero-dollar invoices should not enter standard payment handoff without confirming whether it is a zero-balance statement."
-            ));
-        } else if (total.compareTo(BigDecimal.ZERO) < 0) {
-            findings.add(finding(
-                    "ZERO_OR_NEGATIVE_TOTAL", "ERROR", "total_amount",
-                    total.toPlainString(), "Positive amount > 0.00",
-                    "Invoice total amount is negative (" + total.toPlainString() + ").",
-                    "Negative totals typically represent credit memos or refunds and must not be processed as outgoing vendor payments."
+                    "Invoice total amount is " + total.toPlainString() + ".",
+                    "Non-positive totals require human review before payment."
             ));
         } else if (total.compareTo(HIGH_AMOUNT_THRESHOLD) > 0) {
             findings.add(finding(
                     "SUSPICIOUSLY_HIGH_TOTAL", "WARNING", "total_amount",
                     total.toPlainString(), "<= " + HIGH_AMOUNT_THRESHOLD.toPlainString(),
-                    "Invoice total (" + total.toPlainString() + ") exceeds the standard single-invoice review threshold (" + HIGH_AMOUNT_THRESHOLD.toPlainString() + ").",
-                    "Unusually high totals require secondary human verification to rule out decimal-point OCR misreads."
+                    "Invoice total (" + total.toPlainString() + ") exceeds standard review threshold (" + HIGH_AMOUNT_THRESHOLD.toPlainString() + ").",
+                    "Unusually high totals require human review."
             ));
         }
     }
@@ -360,14 +430,14 @@ public class InvoiceValidationService {
                         "SUSPICIOUS_INVOICE_DATE", "WARNING", "invoice_date",
                         invDate.toString(), "On or before " + today.plusDays(7),
                         "Invoice date (" + invDate + ") is in the future relative to today (" + today + ").",
-                        "Future-dated invoices may reflect OCR date transposition (MM/DD vs DD/MM) or premature billing."
+                        "Future-dated invoices require human review."
                 ));
             } else if (invDate.isBefore(today.minusYears(2))) {
                 findings.add(finding(
                         "STALE_INVOICE_DATE", "WARNING", "invoice_date",
                         invDate.toString(), "Within last 24 months",
                         "Invoice date (" + invDate + ") is more than 2 years old.",
-                        "Stale invoices carry high risk of having already been settled in an earlier accounting cycle."
+                        "Older invoices require human review to ensure they were not already settled."
                 ));
             }
         }
@@ -377,7 +447,7 @@ public class InvoiceValidationService {
                     "DUE_DATE_BEFORE_INVOICE_DATE", "ERROR", "due_date",
                     dueDate.toString(), "On or after " + invDate,
                     "Due date (" + dueDate + ") is earlier than the invoice issue date (" + invDate + ").",
-                    "An inverted due date signals either a document typo or misread date fields."
+                    "Due date earlier than invoice date requires human review."
             ));
         }
     }
@@ -395,7 +465,6 @@ public class InvoiceValidationService {
             if (!isBlank(other.getVendorName()) && normalizeVendor(other.getVendorName()).equals(normVendor)) {
                 String totalStr = other.getTotalAmount() != null ? other.getTotalAmount().toPlainString() : "N/A";
                 matchingRefs.add("Invoice ID #" + other.getId() + " (file: " + other.getOriginalFilename()
-                        + ", batch: " + (other.getBatch() != null ? other.getBatch().getId() : "N/A")
                         + ", total: " + totalStr + ", review: " + other.getReviewStatus() + ")");
             }
         }
@@ -404,9 +473,8 @@ public class InvoiceValidationService {
             findings.add(finding(
                     "DUPLICATE_VENDOR_INVOICE_NUMBER", "ERROR", "invoice_number",
                     inv.getVendorName() + " / " + trimmedInvNum, "Unique invoice number per vendor",
-                    "Possible duplicate invoice: Vendor \"" + inv.getVendorName() + "\" with invoice number \"" + trimmedInvNum
-                            + "\" already exists in " + String.join("; ", matchingRefs) + ".",
-                    "Paying the same vendor invoice number twice is one of the most common causes of duplicate disbursement."
+                    "Matching vendor and invoice number found in " + String.join("; ", matchingRefs) + ".",
+                    "Duplicate vendor invoice numbers require human review to prevent double payment."
             ));
         }
     }
@@ -419,31 +487,36 @@ public class InvoiceValidationService {
         if (!sameHashFiles.isEmpty()) {
             List<String> refs = new ArrayList<>();
             for (Invoice other : sameHashFiles) {
-                refs.add("Invoice ID #" + other.getId() + " (" + other.getOriginalFilename()
-                        + " in Batch #" + (other.getBatch() != null ? other.getBatch().getId() : "N/A") + ")");
+                refs.add("Invoice ID #" + other.getId() + " (" + other.getOriginalFilename() + ")");
             }
             findings.add(finding(
                     "DUPLICATE_FILE_CONTENT", "WARNING", "file_sha256",
                     inv.getFileSha256().substring(0, 12) + "...", "Unique file binary hash",
-                    "Identical file content (SHA-256 match) was previously uploaded as " + String.join(", ", refs) + ".",
-                    "The exact same PDF or scan file was submitted across batches; verify whether this is an accidental re-upload."
+                    "Identical file content (SHA-256 match) also appears in " + String.join(", ", refs) + ".",
+                    "Identical file content requires verification."
             ));
         }
     }
 
     private void checkExtractionUncertaintyAndConflicts(
-            Invoice inv,
             List<String> uncertainOrConflictingNotes,
             List<ValidationFinding> findings
     ) {
         if (uncertainOrConflictingNotes != null) {
             for (String note : uncertainOrConflictingNotes) {
                 if (note != null && !note.isBlank()) {
+                    String lower = note.toLowerCase(Locale.ROOT);
+                    if (lower.contains("currency inferred as inr")) {
+                        continue;
+                    }
+                    if (lower.contains("numeric date") && lower.contains("parsed with standard fallback")) {
+                        continue;
+                    }
                     findings.add(finding(
                             "CONFLICTING_OR_UNCERTAIN_FIELD", "WARNING", "extracted_fields",
-                            note, "Single unambiguous value per field",
-                            "Extraction conflict or uncertainty detected: " + note,
-                            "Conflicting numbers, invoice IDs, or currencies within one document require human inspection before handoff."
+                            note, "Clear unambiguous field value",
+                            "Uncertain or conflicting extraction detail: " + note,
+                            "Uncertain or conflicting values require human review."
                     ));
                 }
             }
@@ -479,28 +552,33 @@ public class InvoiceValidationService {
         summary.setOutcomeLabel(toHumanOutcomeLabel(inv.getValidationOutcome()));
         summary.setReviewStatus(inv.getReviewStatus());
         summary.setPaymentStatus(inv.getPaymentStatus());
-        summary.setHumanReviewRequired(true);
+        summary.setHumanReviewRequired(!"NO_ISSUES_DETECTED".equals(inv.getValidationOutcome()));
         summary.setIssues(findings);
         return summary;
     }
 
     public static String toHumanOutcomeLabel(String outcome) {
         if ("NO_ISSUES_DETECTED".equals(outcome)) {
-            return "No issues detected \u2014 ready for human review";
+            return "No issues detected";
         }
         if ("NEEDS_HUMAN_REVIEW".equals(outcome)) {
             return "Needs human review";
         }
-        if ("FAILED".equals(outcome)) {
-            return "Processing failed";
+        if ("INVALID_DOCUMENT".equals(outcome) || "FAILED".equals(outcome)) {
+            return "Invalid document";
         }
-        return "Pending validation";
+        return "Needs human review";
     }
 
-    private String normalizeVendor(String raw) {
+    public static String normalizeVendor(String raw) {
+        if (raw == null) return "";
         return raw.toLowerCase(Locale.ROOT)
                 .replaceAll("\\b(pvt|ltd|limited|inc|incorporated|llc|co|corp|corporation|llp|plc)\\b", "")
                 .replaceAll("[^a-z0-9]", "");
+    }
+
+    private static boolean isBlankStatic(String s) {
+        return s == null || s.trim().isEmpty();
     }
 
     private boolean isBlank(String s) {

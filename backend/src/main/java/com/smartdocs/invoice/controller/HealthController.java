@@ -1,4 +1,4 @@
-﻿package com.smartdocs.invoice.controller;
+package com.smartdocs.invoice.controller;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
